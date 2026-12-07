@@ -65,27 +65,56 @@ Claude Code는 모르는 키를 무시합니다.)
 
 ## 1. 상태줄(status line)
 
-프롬프트 아래 2줄, **도메인 기준으로 분리** — 위는 **내 Claude 세션**, 아래는 **이 머신**:
+프롬프트 아래 2줄 — 위는 **Claude 사용량**, 아래는 **지금 어디서, 어떤 세션인지**:
 
 ```
 Opus 4.8 (1M) · ⚡xhigh · think on | 🟢 █░░░░░░░░░ 126.5K/1M ( 12.7%) | 5h   9% ⏳3h 54m | 7d  23% used ·  5% over pace ( 8h24m) · ⏳5d 17h | 4h 31m · $2.74
-CPU  10% · RAM  56% · VM  62% · 🏠 my-mac | mydir | v26.11.15 | claude --resume <sid>
+CPU  10% · RAM  56% · VM  62% · 🏠 my-mac | mydir | goal · loop · rc | 💬 fix the flaky parser test | v26.12.07
+```
+
+`/goal`이 걸려 있고, `/loop`이 다음 깨어남을 기다리고, Remote Control이 연결돼 있으면 램프 셋이 켜집니다 — 흐린 단어가 색이 꽉 찬 블록(밝은 청녹색·어두운 청록색·파란색)으로 바뀝니다(아래에서 `GOAL` 양옆에 한 칸씩 더 있는 빈칸은 블록의 여백):
+
+```
+CPU  10% · RAM  56% · VM  62% · 🏠 my-mac | mydir |  GOAL  all tests pass and CI is green ·  LOOP  ⏳12m ·  RC  | 💬 fix the flaky parser test | v26.12.07
 ```
 
 SSH 세션에서는 호스트 세그먼트가 주황색 🌐로 바뀌어, 아랫줄 전체가 "이 세션이 실제로 도는 박스"처럼 읽힙니다:
 
 ```
-CPU  10% · RAM  56% · VM   0% · 🌐 ip-10-0-1-23 | mydir | v26.11.15 | claude --resume <sid>
+CPU  10% · RAM  56% · VM   0% · 🌐 ip-10-0-1-23 | mydir | goal · loop · rc | 💬 fix the flaky parser test | v26.12.07
 ```
 
-- **1줄 — Claude 세션**: 모델, effort, thinking 토글, 컨텍스트 게이지, 그다음 Claude.ai 사용량 한도(Pro/Max) — 각 창은 `사용%` 와 `⏳` 뒤의 리셋 카운트다운으로 표시. 7일 창은 여기에 **주간 페이스**를 쉬운 말로 덧붙입니다: `N% over pace`(균등 리셋 기준선보다 빠르게 소비) 또는 `N% under pace`(여유), 여유량에 따라 색이 바뀌고 그 차이를 시간으로도 함께 표기. 이어서 경과 시간과 비용. 페이스의 기준은 Claude Code가 보내 주는 7일 창의 `resets_at`입니다. 사용량 한도 데이터가 없을 때(API 키 세션)는 토요일 04:00 KST에 리셋된다고 가정하는데 이는 작성자 플랜 기준이며, `STATUSLINE_WEEK_ANCHOR`에 내 리셋 시각 중 하나를 unix 초로 넣으면 바뀝니다.
-- **2줄 — 이 머신**: CPU/RAM/VM을 맨 앞에(실시간으로 변하는 유일한 값이라 왼쪽 첫 자리에 배치), 그다음 머신 **호스트**(🏠 시안=로컬, 🌐 주황=SSH 원격 — 호스트명은 상태줄이 실행되는 머신에서 오므로 SSH에선 원격 서버 이름을 표시), 작업 디렉터리, `vYY.MM.DD` 빌드 태그(저장소 버전과 비교해 오래된 머신 파악), 그리고 맨 오른쪽에 전체 `claude --resume` 명령.
+- **1줄 — Claude 사용량**: 모델, effort, thinking 토글, 컨텍스트 게이지, 그다음 Claude.ai 사용량 한도(Pro/Max) — 각 창은 `사용%` 와 `⏳` 뒤의 리셋 카운트다운으로 표시. 7일 창은 여기에 **주간 페이스**를 쉬운 말로 덧붙입니다: `N% over pace`(균등 리셋 기준선보다 빠르게 소비) 또는 `N% under pace`(여유), 여유량에 따라 색이 바뀌고 그 차이를 시간으로도 함께 표기. 이어서 경과 시간과 비용. 페이스의 기준은 Claude Code가 보내 주는 7일 창의 `resets_at`입니다. 사용량 한도 데이터가 없을 때(API 키 세션)는 토요일 04:00 KST에 리셋된다고 가정하는데 이는 작성자 플랜 기준이며, `STATUSLINE_WEEK_ANCHOR`에 내 리셋 시각 중 하나를 unix 초로 넣으면 바뀝니다.
+- **2줄 — 어디서 / 어떤 세션**: CPU/RAM/VM을 맨 앞에(실시간으로 변하는 유일한 값이라 왼쪽 첫 자리에 배치), 그다음 머신 **호스트**(🏠 시안=로컬, 🌐 주황=SSH 원격 — 호스트명은 상태줄이 실행되는 머신에서 오므로 SSH에선 원격 서버 이름을 표시)와 작업 디렉터리, 이어서 **goal · loop · rc 램프**(아래 참고), **세션 제목**(`claude --resume` 목록에 뜨는 이름), 맨 오른쪽에 `vYY.MM.DD` 빌드 태그(저장소 버전과 비교해 오래된 머신 파악). 램프를 제목 앞에 둬서 제목 길이에 따라 램프 위치가 흔들리지 않게 했습니다. 제목은 맨 뒤라 좁은 터미널에서는 끝에서부터 잘립니다.
 
 모든 수치는 직접 시스템콜로 수집합니다(macOS `mach`/`sysctl`, Linux `/proc`, Windows `kernel32`) — 서브프로세스 없이 갱신당 ~2–5ms. CPU 카운터 캐시는 세션별 파일(`~/.claude/.statusline-cpu/<세션>.json`)이라, Claude Code 세션을 여러 개 띄워도 서로의 측정 간격을 흐트러뜨리거나 느려지게 하지 않습니다.
 
 컨텍스트 토큰 수는 Claude Code가 보내는 페이로드에서 가져옵니다: `total_input_tokens`, 그다음 `current_usage`, 그다음 `used_percentage` 순이며, 각 값은 창 크기 안에 들 때만 받아들이므로 한 필드가 엉뚱한 값이어도 게이지가 사라지는 대신 다음 후보로 넘어갑니다. transcript 파일은 셋 다 쓸 수 없을 때만 읽습니다.
 
 호스트는 셸의 조상 프로세스에 `sshd`/`mosh-server`/SSM 세션이 있거나 그 머신이 EC2 인스턴스(DMI 제조사 또는 기본 호스트명 `ip-A-B-C-D`)이면 🌐로 표시됩니다. tmux 서버나 서비스 매니저가 `SSH_*` 변수를 떨어뜨려도 원격 박스가 로컬처럼 보이지 않습니다.
+
+### 세션 제목과 goal / loop / rc 램프
+
+2줄의 제목은 `claude --resume` 목록에 그 세션이 뜨는 이름입니다. 첫 대화가 오간 뒤 Claude Code가 자동으로 지어 주고, 세션 안에서 **`/rename <이름>`**(또는 실행할 때 `claude -n <이름>`)으로 직접 정하면 그 이름으로 바뀌며 굵게 표시됩니다. 최대 48칸, 좁은 터미널에서는 더 짧게 잘립니다.
+
+`goal` · `loop` · `rc`는 램프입니다. 켜짐과 꺼짐은 색조만이 아니라 모양이 다르므로, 곁눈으로도 보이고 색 없는 스크린샷에서도 구분됩니다:
+
+- **꺼짐** — 흐린 회색 소문자 단어만: `goal`
+- **켜짐** — 램프 색으로 꽉 채운 블록 안에 굵은 검정 대문자(양옆 한 칸 여백): 밝은 청녹색 `GOAL`, 어두운 청록색 `LOOP`, 파란색 `RC`. 램프의 세부 내용은 블록 뒤에 보통 배경으로 이어집니다.
+
+| 램프 | 꺼짐 | 켜짐 | 의미 |
+|---|---|---|---|
+| goal | `goal` | `GOAL` `every test in the suite passes…` | `/goal`을 수행 중 — 뒤에 그 조건. 해제·달성·포기되면 꺼짐 |
+| loop | `loop` | `LOOP` `⏳12m` | 자율 간격 `/loop`이 대기 중, 다음 깨어남까지 12분 |
+| | | `LOOP` `running` | 깨어나서 이번 회차를 수행 중 |
+| | | `LOOP` `5m` | 고정 간격 `/loop 5m …`(반복 예약 작업)이 걸려 있음. `+N`은 그 밖의 루프 수 |
+| rc | `rc` | `RC` | Remote Control(`/remote-control`, `--remote-control`)이 연결됨 |
+
+예를 들어 `goal ·  LOOP  ⏳12m +1 · rc`는 goal 없음, loop 둘이 걸려 있음(하나는 12분 뒤 깨어남), Remote Control 미연결이라는 뜻입니다.
+
+이 셋은 Claude Code가 상태줄에 넘겨주는 페이로드에 없어서, Claude Code가 디스크에 남기는 기록에서 읽습니다: rc는 세션 레지스트리(`~/.claude/sessions/<pid>.json`), goal과 loop는 세션 transcript. transcript는 증분으로 읽습니다 — 직전 갱신 이후 덧붙은 바이트만 읽고 위치를 `~/.claude/.statusline-cpu/<세션>.scan.json`에 저장하므로, 세션이 아무리 길어져도 갱신당 1ms 미만입니다(33MB transcript를 처음 만났을 때 한 번만 ~20ms). 읽을 원본이 아예 없는 램프(레지스트리가 없는 옛 Claude Code 등)는 꺼짐으로 표시하지 않고 그리지 않습니다.
+
+이 파일들은 공식 인터페이스가 아니므로 램프는 최선의 추정입니다: 손으로 취소한 loop는 예정된 깨어남 시각까지 카운트다운이 남고, 고정 간격 loop는 그것을 만든 프로세스가 살아 있는 동안 걸려 있는 것으로 봅니다.
 
 ### 글자가 밀리거나 깨질 때 — 이모지 대신 ASCII
 
@@ -105,22 +134,24 @@ Windows: `"command": "\"C:/Users/you/.claude/statusline-rs.exe\" --ascii"`.
 | `⚡max` effort | `eff max` |
 | `⏳3d 14h` 리셋 카운트다운 | `~3d 14h` |
 | `🏠 host` / `🌐 host` | `@host` / `ssh:host` |
+| `💬 제목`, 잘림 표시 `…` | `제목`, 잘림 표시 `..` |
+| 켜지면 색 블록 `GOAL` / `LOOP` / `RC`, 꺼지면 `goal` / `loop` / `rc` | 켜지면 `[GOAL]` / `[LOOP]` / `[RC]`(같은 색 블록 위에 대괄호 대문자), 꺼지면 소문자 |
 | 구간 안 구분자 `·` | `,` |
 
 ```
 Fable 5.1, eff max, think on | [#.........] 136.8K/1M ( 13.6%) | 5h  11% ~0h 42m | 7d  33% used, 15% under pace (23h31m), ~3d 14h | 23h 13m, $539.75
-CPU  16%, RAM  54%, VM  29%, ssh:ip-172-31-16-160 | accounts | v26.11.15 | claude --resume <sid>
+CPU  16%, RAM  54%, VM  29%, ssh:ip-172-31-16-160 | accounts | [GOAL] all tests pass and CI is green, [LOOP] ~12m, rc | fix the flaky parser test | v26.12.07
 ```
 
 **갱신마다 바뀌는 값은 모두 고정 폭입니다**(두 모드 공통): 퍼센트는 세 자리 오른쪽 정렬(`  4%`, ` 14%`, `100%`), 토큰 수는 6자(` 12.3K`, `136.8K`, ` 1.02M`), 시간은 6자(`0h 42m`, `3d 14h`, `( 8h24m)`), 경과 시간과 비용은 7자(` 0h 42m`, `  $5.37`). 숫자가 자릿수를 넘어도 뒤가 밀리지 않고, 셀 단위로 다시 그리는 계층은 바뀐 숫자만 고칩니다.
 
 ### 좁은 터미널
 
-Claude Code는 터미널 크기를 `COLUMNS`로 넘겨주며, 각 줄은 거기에 맞춰집니다(Claude Code 자체 여백용으로 2칸을 남깁니다). 맞을 때까지 정해진 순서로 조각을 뺍니다: resume 명령, 페이스의 괄호 시간, 비용, 버전, 경과 시간, `think`, 페이스 문구, VM, effort, 5h 카운트다운, 게이지, 7d 카운트다운, RAM, 디렉터리, 마지막으로 토큰 수(퍼센트는 남음). 줄이 꺾이는 일이 없고, 사용량 숫자가 가장 늦게 빠집니다. `--width N`(또는 `STATUSLINE_WIDTH`)으로 감지된 폭을 덮어쓸 수 있고, `--width 0`이면 줄이지 않습니다. 120칸 창에서는 위의 줄이 이렇게 됩니다:
+Claude Code는 터미널 크기를 `COLUMNS`로 넘겨주며, 각 줄은 거기에 맞춰집니다(Claude Code 자체 여백용으로 2칸을 남깁니다). 맞을 때까지 정해진 순서로 조각을 뺍니다. 1줄: 페이스의 괄호 시간, 비용, 경과 시간, `think`, 페이스 문구, effort, 5h 카운트다운, 게이지, 7d 카운트다운, 마지막으로 토큰 수(퍼센트는 남음). 2줄: 꺼진 램프(셋이 함께), 제목을 30칸으로, goal 조건, 버전, 제목을 18칸으로, VM, loop 세부, 제목, RAM, 디렉터리, 호스트, CPU, 그리고 맨 마지막에야 켜진 램프. 줄이 꺾이는 일이 없고, 사용량 숫자와 켜진 램프가 가장 늦게 빠집니다. `--width N`(또는 `STATUSLINE_WIDTH`)으로 감지된 폭을 덮어쓸 수 있고, `--width 0`이면 줄이지 않습니다. 120칸 창에서는 위의 줄이 이렇게 됩니다:
 
 ```
 Fable 5.1 · ⚡max | 🟢 █░░░░░░░░░ 136.8K/1M ( 13.7%) | 5h  11% ⏳0h 41m | 7d  33% used · 16% under pace · ⏳3d 13h
-CPU  23% · RAM  78% · VM  77% · 🏠 my-mac | mydir | v26.11.15
+CPU  23% · RAM  78% · VM  77% · 🏠 my-mac | mydir | goal · loop · rc | 💬 fix the flaky parser test | v26.12.07
 ```
 
 ---

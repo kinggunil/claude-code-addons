@@ -14,8 +14,23 @@
 //
 // Reads Claude Code's JSON on stdin and prints a two-line colored status bar,
 // split by domain:
-//   line 1 (Claude session): model · effort · think | context gauge | 5h | 7d pace | elapsed · cost
-//   line 2 (this machine):   CPU · RAM · VM · host | dir | version | claude --resume <sid>
+//   line 1 (Claude budget): model · effort · think | context gauge | 5h | 7d pace | elapsed · cost
+//   line 2 (where / which):  CPU · RAM · VM · host | dir | goal · loop · rc | session title | version
+//
+// Session title: the name `claude --resume` lists for this session — what /rename
+//   (or `claude -n <name>`) set, bold; else the title Claude Code generated.
+// Lamps: `goal`, `loop` and `rc` sit as dim lower-case words while off. On, each
+//   becomes a solid block of its color with dark bold capitals (" GOAL ",
+//   " LOOP ", " RC "; "[GOAL]" in ASCII) — a shape, not just a hue, so it
+//   is seen from the corner of the eye and survives a colorless screenshot. They
+//   are on while a /goal is being pursued (its condition follows), a /loop is
+//   armed (countdown to the next wakeup, "running" during an iteration, or the
+//   interval of a fixed one) and Remote Control is linked. None of the three is
+//   in the status-line payload, so they are read from what Claude Code keeps on
+//   disk: the session registry (~/.claude/sessions/<pid>.json) for rc, the
+//   transcript for goal and loop. The transcript is read incrementally — only the
+//   bytes appended since the last refresh — with the position cached next to the
+//   CPU counters.
 //
 // Zero subprocess spawns: macOS stats via mach host_statistics/host_statistics64
 //   + sysctlbyname FFI, Linux via /proc, Windows via kernel32.
@@ -35,9 +50,11 @@
 //   the digits that changed.
 // Width: Claude Code puts the terminal size in COLUMNS before running the script.
 //   Each line is fitted to it (minus a 2-column margin for Claude Code's framing)
-//   by shedding pieces in a fixed order — resume command, pace detail, cost,
-//   version, elapsed, think, pace words, VM, effort, 5h countdown, gauge, 7d
-//   countdown, RAM, dir, token count — so a narrow window never wraps the line.
+//   by shedding pieces in a fixed order — line 1: pace detail, cost, elapsed,
+//   think, pace words, effort, 5h countdown, gauge, 7d countdown, token count;
+//   line 2: unlit lamps, the long title, the goal text, version, more of the
+//   title, VM, loop detail, the title, RAM, dir, host, CPU, lit lamps — so a
+//   narrow window never wraps the line.
 //   `--width N` (or STATUSLINE_WIDTH) overrides; 0 disables fitting.
 //
 // CPU% is the average load since the previous refresh: cumulative kernel counters
@@ -66,7 +83,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // each further same-day revision (so a newer same-day build sorts after an
 // older one). Date-based means a glance tells you how old a build is without
 // looking anything up.
-const VERSION: &str = "26.11.15";
+const VERSION: &str = "26.12.07.7";
 
 // ---------------- ANSI palette ----------------
 const RESET: &str = "\x1b[0m";
@@ -80,6 +97,16 @@ const C_DIR: &str = "\x1b[38;5;75m"; // blue
 const C_SEP: &str = "\x1b[38;5;238m"; // faint separator
 const C_HOST: &str = "\x1b[38;5;44m"; // cyan — local host (cool complement to SSH orange)
 const C_ERR: &str = "\x1b[38;5;196m"; // red
+const C_TITLE: &str = "\x1b[38;5;223m"; // cream  (session title)
+const C_LOOP: &str = "\x1b[38;5;30m"; // dark teal (loop lamp's detail: countdown, interval)
+const C_NOTE: &str = "\x1b[38;5;250m"; // light gray (goal condition text)
+// A lit lamp is a block: one of these backgrounds under dark text. Index 16, not
+// ANSI black, so "bold is bright" terminals don't turn the text gray.
+const C_INK: &str = "\x1b[38;5;16m"; // black  (text on a lit lamp)
+// lit lamps: one blue-green family, each its own shade
+const B_GOAL: &str = "\x1b[48;5;50m"; // bright aquamarine (goal lamp, lit)
+const B_LOOP: &str = "\x1b[48;5;30m"; // dark teal         (loop lamp, lit)
+const B_RC: &str = "\x1b[48;5;33m"; // blue              (rc lamp, lit)
 
 fn fg(n: u16) -> String {
     format!("\x1b[38;5;{}m", n)
@@ -209,6 +236,36 @@ impl Glyphs {
             (true, false) => format!("@{}", name),
             (false, true) => format!("🌐 {}", name),
             (false, false) => format!("🏠 {}", name),
+        }
+    }
+
+    /// Session title: "💬 name" / the bare name.
+    fn title(&self, name: &str) -> String {
+        if self.ascii {
+            name.to_string()
+        } else {
+            format!("💬 {}", name)
+        }
+    }
+
+    /// A session lamp's label. Unlit: the bare lower-case word. Lit: capitals with
+    /// a space of padding each side for the color block it is drawn on (" GOAL ");
+    /// ASCII brackets it instead ("[GOAL]"). Either way on and off differ in shape
+    /// as well as color, so the state reads with no color at all.
+    fn lamp(&self, word: &str, lit: bool) -> String {
+        match (lit, self.ascii) {
+            (false, _) => word.to_string(),
+            (true, true) => format!("[{}]", word.to_ascii_uppercase()),
+            (true, false) => format!(" {} ", word.to_ascii_uppercase()),
+        }
+    }
+
+    /// Marks text cut to fit.
+    fn ellipsis(&self) -> &'static str {
+        if self.ascii {
+            ".."
+        } else {
+            "…"
         }
     }
 }
@@ -426,8 +483,9 @@ fn libc_widths_ok() -> Option<bool> {
     if !loaded {
         return None;
     }
-    let wide = [0x1F7E2, 0x23F3, 0x1F3E0, 0x1F310, 0x26A1, 0x1F525, 0x1F6A8]; // 🟢 ⏳ 🏠 🌐 ⚡ 🔥 🚨
-    let narrow = [0x2588, 0x2591, 0x00B7]; // █ ░ ·
+    // 🟢 ⏳ 🏠 🌐 ⚡ 🔥 🚨 💬
+    let wide = [0x1F7E2, 0x23F3, 0x1F3E0, 0x1F310, 0x26A1, 0x1F525, 0x1F6A8, 0x1F4AC];
+    let narrow = [0x2588, 0x2591, 0x00B7, 0x2026]; // █ ░ · …
     Some(
         wide.iter().all(|&c| unsafe { wcwidth(c) } == 2)
             && narrow.iter().all(|&c| unsafe { wcwidth(c) } == 1),
@@ -442,19 +500,26 @@ fn libc_widths_ok() -> Option<bool> {
 // ---------------- width-aware layout ----------------
 
 // Drop ranks: on a terminal narrower than the line, pieces are shed in this order
-// (lowest first) until it fits. The live budget numbers survive longest.
-const R_RESUME: u8 = 5;
+// (lowest first) until it fits. Each line is fitted on its own, so a rank only
+// competes with the others on its line. The live budget numbers survive longest
+// on line 1; on line 2 the lit lamps do (they are short, and rarely on).
+const R_LAMP_OFF: u8 = 2; // unlit goal / loop / rc lamps
+const R_TITLE_LONG: u8 = 5; // session title: 48 → 30 columns
+const R_GOAL_TEXT: u8 = 8; // the goal's condition (the lamp stays)
 const R_PACE_TIME: u8 = 10;
 const R_COST: u8 = 15;
 const R_VERSION: u8 = 20;
+const R_TITLE_MID: u8 = 22; // session title: 30 → 18 columns
 const R_ELAPSED: u8 = 25;
 const R_THINK: u8 = 30;
 const R_PACE_WORDS: u8 = 35;
 const R_VM: u8 = 36;
+const R_LOOP_DETAIL: u8 = 38; // loop countdown / "running" / interval (the lamp stays)
 const R_EFFORT: u8 = 40;
 const R_RESET_5H: u8 = 45;
 const R_GAUGE: u8 = 50;
 const R_RESET_7D: u8 = 55;
+const R_TITLE: u8 = 58; // session title goes
 const R_RAM: u8 = 60;
 const R_DIR: u8 = 65;
 const R_TOKENS: u8 = 70;
@@ -462,6 +527,7 @@ const R_HOST: u8 = 75;
 const R_CPU: u8 = 80;
 const R_USED_7D: u8 = 85;
 const R_USED_5H: u8 = 90;
+const R_LAMP_ON: u8 = 95; // lit goal / loop / rc lamps
 
 /// One piece of a sector with progressively shorter renderings: `cands[0]` is the
 /// full text and moving on to `cands[i + 1]` has priority `ranks[i]` (lower goes
@@ -550,7 +616,8 @@ fn render_line(sectors: &[Sector], sep: &str) -> String {
 }
 
 /// Shed the lowest-ranked pieces until the line fits `width` columns (None =
-/// unlimited). When nothing is left to shed, the shortest form is returned as is.
+/// unlimited): one piece per step, or every piece of its sector that shares its
+/// rank. When nothing is left to shed, the shortest form is returned as is.
 fn fit_line(mut sectors: Vec<Sector>, width: Option<usize>, sep: &str) -> String {
     loop {
         let line = render_line(&sectors, sep);
@@ -572,7 +639,15 @@ fn fit_line(mut sectors: Vec<Sector>, width: Option<usize>, sep: &str) -> String
             }
         }
         match best {
-            Some((_, si, ii)) => sectors[si].items[ii].idx += 1,
+            // pieces of that sector sharing the rank go in the same step: the unlit
+            // lamps leave together rather than one by one
+            Some((rank, si, _)) => {
+                for it in sectors[si].items.iter_mut() {
+                    if it.next_rank() == Some(rank) {
+                        it.idx += 1;
+                    }
+                }
+            }
             None => return line,
         }
     }
@@ -1322,6 +1397,12 @@ fn delta_pct(p: (u64, u64), c: (u64, u64)) -> Option<f64> {
 /// refreshing at once kept resetting each other's interval, which pushed every
 /// other run onto the 100 ms inline-sample path (30 ms → 145 ms per refresh).
 fn cpu_state_path(sid: &str) -> PathBuf {
+    state_path(sid, "json")
+}
+
+/// A per-session cache file under ~/.claude/.statusline-cpu/: "<session>.<ext>",
+/// the session id reduced to file-name-safe characters.
+fn state_path(sid: &str, ext: &str) -> PathBuf {
     let safe: String = sid
         .chars()
         .map(|c| {
@@ -1336,7 +1417,7 @@ fn cpu_state_path(sid: &str) -> PathBuf {
     home()
         .join(".claude")
         .join(".statusline-cpu")
-        .join(format!("{}.json", name))
+        .join(format!("{}.{}", name, ext))
 }
 
 /// Delete state files no session has touched for `max_age` (sessions that have
@@ -1778,6 +1859,772 @@ fn transcript_context_tokens(path: &str) -> u64 {
     0
 }
 
+// ---------------- session: title, goal, loop, remote control ----------------
+//
+// The payload carries the session title (`session_name`). Goal, loop and Remote
+// Control are not in it, so they come from what Claude Code itself keeps on disk:
+//   rc   — ~/.claude/sessions/<pid>.json of the process running this session:
+//          `bridgeSessionId` is a string while Remote Control is linked, null after
+//   goal — the transcript: /goal and every verdict of its evaluator append a
+//          `goal_status` attachment; the last one says whether a goal is active
+//   loop — the transcript: the result of each ScheduleWakeup call (`scheduledFor`,
+//          or `stopped`) for a self-paced /loop; CronCreate / CronDelete for a
+//          fixed-interval one
+// Nothing here is a documented interface: every reader below accepts only the
+// exact shape it knows and otherwise reports "off", and a lamp whose source is
+// missing altogether is not drawn.
+
+/// Claude Code's config directory: CLAUDE_CONFIG_DIR when set, else ~/.claude.
+fn claude_dir() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".claude"))
+}
+
+/// One line of plain text: control characters (a newline or an escape sequence
+/// would break the status line) become spaces, runs of whitespace collapse.
+fn clean_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut gap = true; // swallows leading whitespace
+    for c in s.chars() {
+        if c.is_whitespace() || c.is_control() {
+            if !gap {
+                out.push(' ');
+                gap = true;
+            }
+        } else {
+            out.push(c);
+            gap = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// `s` cut to at most `max` terminal columns (a Hangul syllable takes two), the
+/// cut marked with `ellipsis`.
+fn truncate_cols(s: &str, max: usize, ellipsis: &str) -> String {
+    if display_width(s) <= max {
+        return s.to_string();
+    }
+    let room = max.saturating_sub(display_width(ellipsis));
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = char_cols(c);
+        if w + cw > room {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push_str(ellipsis);
+    out
+}
+
+/// "2026-12-07T05:28:53.551Z" → unix milliseconds. Transcript timestamps are
+/// always UTC in this form; None for anything else.
+fn iso_ms(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':'
+    {
+        return None;
+    }
+    let num = |from: usize, to: usize| s.get(from..to).and_then(|t| t.parse::<i64>().ok());
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let mut ms = 0.0;
+    if b.get(19) == Some(&b'.') {
+        let frac: String = s[20..].chars().take_while(char::is_ascii_digit).take(3).collect();
+        if !frac.is_empty() {
+            ms = frac.parse::<f64>().ok()? * 10f64.powi(3 - frac.len() as i32);
+        }
+    }
+    // days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's days_from_civil)
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + h * 3600 + mi * 60 + sec) as f64 * 1000.0 + ms)
+}
+
+/// A JSON string literal.
+fn json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+// -- the session registry: is Remote Control linked, is the session working --
+
+/// What Claude Code publishes about a live session in ~/.claude/sessions/<pid>.json.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Registry {
+    /// Remote Control is linked: `bridgeSessionId` is a non-empty string
+    rc: bool,
+    /// "busy" / "idle" / "waiting"; empty when this Claude Code doesn't report it
+    status: String,
+    /// when the process started, unix ms (0 = unknown)
+    started_ms: f64,
+}
+
+fn registry_from(o: &Json) -> Registry {
+    Registry {
+        rc: o
+            .get("bridgeSessionId")
+            .and_then(Json::as_str)
+            .map_or(false, |s| !s.is_empty()),
+        status: o
+            .get("status")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string(),
+        started_ms: o.get("startedAt").and_then(Json::as_f64).unwrap_or(0.0),
+    }
+}
+
+/// The record of the process running session `sid`: the most recently started
+/// one when several name it (a process that crashed leaves its file behind).
+/// None when no record names the session — then nothing is known about it.
+fn read_registry(dir: &Path, sid: &str) -> Option<Registry> {
+    if sid.is_empty() {
+        return None;
+    }
+    let mut best: Option<Registry> = None;
+    for e in fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        if e.metadata().map_or(true, |m| m.len() > 65_536) {
+            continue;
+        }
+        // Claude Code rewrites the record in place: a read that lands mid-write
+        // sees a torn file, and the second look gets the whole one
+        let record = (0..2).find_map(|_| {
+            let text = fs::read_to_string(&p).ok()?;
+            if !text.contains(sid) {
+                return Some(None); // another session's record
+            }
+            parse(text.trim()).ok().map(Some)
+        });
+        let o = match record {
+            Some(Some(o)) => o,
+            _ => continue,
+        };
+        if o.get("sessionId").and_then(Json::as_str) != Some(sid) {
+            continue;
+        }
+        let r = registry_from(&o);
+        if best.as_ref().map_or(true, |b| r.started_ms >= b.started_ms) {
+            best = Some(r);
+        }
+    }
+    best
+}
+
+// -- the transcript: titles, the goal, the loops --
+
+/// A fixed-interval /loop: a recurring CronCreate job.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct CronJob {
+    id: String,
+    /// its 5-field expression (the tool's own wording when the call wasn't seen)
+    cron: String,
+    /// when it was created, unix ms — jobs live in the process that made them
+    made_ms: f64,
+}
+
+/// What the transcript has said so far, and how far it has been read. Cached per
+/// session in ~/.claude/.statusline-cpu/<session>.scan.json so a refresh reads
+/// only the bytes appended since the previous one.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Scan {
+    path: String,
+    /// bytes read so far; always just past a newline, or inside a line being skipped
+    off: u64,
+    /// `off` is inside a line longer than a whole read: drop bytes up to its newline
+    skip: bool,
+    /// the name /rename (or `claude -n`) gave the session
+    custom_title: String,
+    /// the title Claude Code generated
+    ai_title: String,
+    /// the active goal's condition; empty = no goal
+    goal: String,
+    /// when the self-paced loop wakes next, unix ms; 0 = none scheduled
+    wake_ms: f64,
+    /// that wakeup came and went without the loop arming another
+    wake_over: bool,
+    crons: Vec<CronJob>,
+    /// CronCreate calls whose result hasn't been read yet: (tool_use id, expression)
+    pend: Vec<(String, String)>,
+}
+
+/// Lines worth parsing all carry one of these. Claude Code writes compact JSON
+/// and a quote inside a string value is always escaped, so text that merely
+/// mentions a key (this file open in a session, say) cannot match.
+const SCAN_NEEDLES: [&str; 8] = [
+    "\"goal_status\"",
+    "\"scheduledFor\"",
+    "\"humanSchedule\"",
+    "\"name\":\"CronCreate\"",
+    "\"name\":\"CronDelete\"",
+    "\"session_cron_carry\"",
+    "\"type\":\"custom-title\"",
+    "\"type\":\"ai-title\"",
+];
+
+/// The longest transcript line worth a look: the records read here run to a few
+/// KB, while tool results and request dumps — most of the file — run to megabytes.
+const SCAN_LINE_MAX: usize = 256 * 1024;
+/// The most bytes read per refresh. A long transcript met for the first time is
+/// caught up over a few refreshes instead of stalling one.
+const SCAN_SLICE: usize = 32 * 1024 * 1024;
+
+fn put_cron(st: &mut Scan, job: CronJob) {
+    st.crons.retain(|c| c.id != job.id);
+    st.crons.push(job);
+    if st.crons.len() > 32 {
+        st.crons.remove(0);
+    }
+}
+
+/// Fold one transcript line into the state.
+fn scan_line(st: &mut Scan, line: &str) {
+    if !SCAN_NEEDLES.iter().any(|n| line.contains(n)) {
+        return;
+    }
+    let o = match parse(line) {
+        Ok(o) => o,
+        Err(_) => return,
+    };
+    if o.get("isSidechain").and_then(Json::as_bool) == Some(true) {
+        return; // a subagent's row, not the session's
+    }
+    let ts = o
+        .get("timestamp")
+        .and_then(Json::as_str)
+        .and_then(iso_ms)
+        .unwrap_or(0.0);
+    let text = |j: &Json, k: &str| j.get(k).and_then(Json::as_str).map(clean_text);
+    let is = |j: &Json, k: &str| j.get(k).and_then(Json::as_bool) == Some(true);
+
+    match o.get("type").and_then(Json::as_str).unwrap_or("") {
+        "custom-title" => {
+            if let Some(t) = text(&o, "customTitle") {
+                st.custom_title = t;
+            }
+        }
+        "ai-title" => {
+            if let Some(t) = text(&o, "aiTitle") {
+                st.ai_title = t;
+            }
+        }
+        "attachment" => {
+            let a = match o.get("attachment") {
+                Some(a) => a,
+                None => return,
+            };
+            match a.get("type").and_then(Json::as_str) {
+                // set: {met:false, sentinel:true}; "not yet" verdict: {met:false, reason};
+                // achieved or cleared: {met:true}; given up: {failed:true}
+                Some("goal_status") => {
+                    st.goal = if is(a, "met") || is(a, "failed") {
+                        String::new()
+                    } else {
+                        text(a, "condition").unwrap_or_default()
+                    };
+                }
+                // loops handed over by /clear or a resume
+                Some("session_cron_carry") => {
+                    for key in ["tasks", "otherArmed"] {
+                        if let Some(Json::Arr(tasks)) = a.get(key) {
+                            for t in tasks {
+                                let recurring = t.get("recurring").and_then(Json::as_bool) != Some(false);
+                                if let (Some(id), Some(cron), true) = (text(t, "id"), text(t, "cron"), recurring) {
+                                    put_cron(st, CronJob { id, cron, made_ms: ts });
+                                }
+                            }
+                        }
+                    }
+                    if let Some(at) = a.path(&["wakeup", "scheduledFor"]).and_then(Json::as_f64) {
+                        if at > 0.0 {
+                            st.wake_ms = at;
+                            st.wake_over = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "assistant" => {
+            if let Some(Json::Arr(blocks)) = o.path(&["message", "content"]) {
+                for b in blocks {
+                    if b.get("type").and_then(Json::as_str) != Some("tool_use") {
+                        continue;
+                    }
+                    let input = match b.get("input") {
+                        Some(i) => i,
+                        None => continue,
+                    };
+                    match b.get("name").and_then(Json::as_str) {
+                        // the job's id only arrives with the result: remember the call
+                        Some("CronCreate") => {
+                            if let (Some(call), Some(cron)) = (text(b, "id"), text(input, "cron")) {
+                                st.pend.retain(|(c, _)| *c != call);
+                                st.pend.push((call, cron));
+                                if st.pend.len() > 16 {
+                                    st.pend.remove(0);
+                                }
+                            }
+                        }
+                        Some("CronDelete") => {
+                            if let Some(id) = text(input, "id") {
+                                st.crons.retain(|c| c.id != id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "user" => {
+            let r = match o.get("toolUseResult") {
+                Some(r) => r,
+                None => return,
+            };
+            if let Some(at) = r.get("scheduledFor").and_then(Json::as_f64) {
+                // ScheduleWakeup: {scheduledFor: ms, clampedDelaySeconds, wasClamped}, and
+                // {scheduledFor: 0, stopped: true, ...} when the model ends the loop
+                if r.get("clampedDelaySeconds").is_some() {
+                    st.wake_ms = if is(r, "stopped") || at <= 0.0 { 0.0 } else { at };
+                    st.wake_over = false;
+                }
+            } else if let (Some(id), Some(human)) = (text(r, "id"), text(r, "humanSchedule")) {
+                // CronCreate: {id, humanSchedule, recurring, durable, nextFireAt}
+                let call = match o.path(&["message", "content"]) {
+                    Some(Json::Arr(blocks)) => blocks.iter().find_map(|b| text(b, "tool_use_id")),
+                    _ => None,
+                };
+                let seen = call.and_then(|c| st.pend.iter().position(|(p, _)| *p == c));
+                let cron = match seen {
+                    Some(i) => st.pend.remove(i).1,
+                    None => human,
+                };
+                // a one-shot reminder is not a loop
+                if r.get("recurring").and_then(Json::as_bool) != Some(false) {
+                    put_cron(st, CronJob { id, cron, made_ms: ts });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Read what was appended to the transcript since `st.off` (at most `slice`
+/// bytes) and fold its complete lines into `st`. A transcript that is not the one
+/// `st` describes, or that has shrunk, is read again from the start.
+fn scan_transcript(st: &mut Scan, path: &str, slice: usize) {
+    let mut f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return, // not written yet (a session's first seconds)
+    };
+    let len = match f.metadata() {
+        Ok(m) => m.len(),
+        Err(_) => return,
+    };
+    if st.path != path || len < st.off {
+        *st = Scan {
+            path: path.to_string(),
+            ..Scan::default()
+        };
+    }
+    if len == st.off || f.seek(SeekFrom::Start(st.off)).is_err() {
+        return;
+    }
+    let mut buf = Vec::new();
+    if f.take(slice as u64).read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return;
+    }
+    let mut start = 0;
+    if st.skip {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                start = i + 1;
+                st.skip = false;
+            }
+            None => {
+                st.off += buf.len() as u64;
+                return;
+            }
+        }
+    }
+    match buf.iter().rposition(|&b| b == b'\n') {
+        Some(end) if end >= start => {
+            for line in buf[start..end].split(|&b| b == b'\n') {
+                if line.is_empty() || line.len() > SCAN_LINE_MAX {
+                    continue;
+                }
+                if let Ok(s) = std::str::from_utf8(line) {
+                    scan_line(st, s.trim_end_matches('\r'));
+                }
+            }
+            st.off += end as u64 + 1;
+        }
+        // no complete line in what was read:
+        _ if start == 0 && buf.len() >= slice => {
+            // one line longer than a whole read — far past anything read here
+            st.off += buf.len() as u64;
+            st.skip = true;
+        }
+        // the tail is a line still being written, or one this read only caught
+        // the head of: the next read starts at its first byte
+        _ => st.off += start as u64,
+    }
+}
+
+fn scan_state_path(sid: &str) -> PathBuf {
+    state_path(sid, "scan.json")
+}
+
+fn scan_to_json(st: &Scan) -> String {
+    let crons: Vec<String> = st
+        .crons
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"id\": {}, \"cron\": {}, \"made\": {}}}",
+                json_str(&c.id),
+                json_str(&c.cron),
+                c.made_ms
+            )
+        })
+        .collect();
+    let pend: Vec<String> = st
+        .pend
+        .iter()
+        .map(|(call, cron)| format!("[{}, {}]", json_str(call), json_str(cron)))
+        .collect();
+    format!(
+        "{{\"path\": {}, \"off\": {}, \"skip\": {}, \"custom\": {}, \"ai\": {}, \"goal\": {}, \"wake\": {}, \"wake_over\": {}, \"crons\": [{}], \"pend\": [{}]}}",
+        json_str(&st.path),
+        st.off,
+        st.skip,
+        json_str(&st.custom_title),
+        json_str(&st.ai_title),
+        json_str(&st.goal),
+        st.wake_ms,
+        st.wake_over,
+        crons.join(", "),
+        pend.join(", ")
+    )
+}
+
+fn scan_from_json(o: &Json) -> Scan {
+    let text = |j: &Json, k: &str| j.get(k).and_then(Json::as_str).unwrap_or("").to_string();
+    let num = |j: &Json, k: &str| j.get(k).and_then(Json::as_f64).unwrap_or(0.0);
+    let flag = |j: &Json, k: &str| j.get(k).and_then(Json::as_bool).unwrap_or(false);
+    let mut st = Scan {
+        path: text(o, "path"),
+        off: num(o, "off").max(0.0) as u64,
+        skip: flag(o, "skip"),
+        custom_title: text(o, "custom"),
+        ai_title: text(o, "ai"),
+        goal: text(o, "goal"),
+        wake_ms: num(o, "wake"),
+        wake_over: flag(o, "wake_over"),
+        crons: Vec::new(),
+        pend: Vec::new(),
+    };
+    if let Some(Json::Arr(v)) = o.get("crons") {
+        for c in v {
+            st.crons.push(CronJob {
+                id: text(c, "id"),
+                cron: text(c, "cron"),
+                made_ms: num(c, "made"),
+            });
+        }
+    }
+    if let Some(Json::Arr(v)) = o.get("pend") {
+        for p in v {
+            if let Json::Arr(pair) = p {
+                if let (Some(call), Some(cron)) =
+                    (pair.first().and_then(Json::as_str), pair.get(1).and_then(Json::as_str))
+                {
+                    st.pend.push((call.to_string(), cron.to_string()));
+                }
+            }
+        }
+    }
+    st
+}
+
+fn load_scan(path: &Path) -> Scan {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|t| parse(t.trim()).ok())
+        .map(|o| scan_from_json(&o))
+        .unwrap_or_default()
+}
+
+fn save_scan(path: &Path, st: &Scan) {
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    // atomic replace, as for the CPU counters
+    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
+    if fs::write(&tmp, scan_to_json(st)).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+// -- loops --
+
+/// What the loop lamp shows.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LoopView {
+    /// seconds until the self-paced loop wakes
+    wake_in: Option<f64>,
+    /// its wakeup has come and the session is working through the iteration
+    running: bool,
+    /// the fixed-interval loops alive in this process: "5m", "2h", or "" for a
+    /// schedule that isn't a plain interval
+    every: Vec<String>,
+}
+
+impl LoopView {
+    fn count(&self) -> usize {
+        (self.wake_in.is_some() || self.running) as usize + self.every.len()
+    }
+}
+
+/// How long after its time a wakeup may still be on its way in (the scheduler
+/// fires when the session is idle, on its own tick).
+const WAKE_GRACE_MS: f64 = 20_000.0;
+/// Past this a busy session is no longer assumed to be inside the iteration.
+const WAKE_RUN_MAX_MS: f64 = 6.0 * 3_600_000.0;
+/// Claude Code retires a recurring job after 30 days.
+const CRON_MAX_AGE_MS: f64 = 30.0 * 86_400_000.0;
+
+/// The interval a cron expression repeats at, for the plain shapes /loop makes:
+/// "*/5 * * * *" → "5m", "7 */2 * * *" → "2h", "7 * * * *" → "1h",
+/// "57 8 * * *" → "1d". None for anything else.
+fn cron_every(expr: &str) -> Option<String> {
+    let f: Vec<&str> = expr.split_whitespace().collect();
+    if f.len() != 5 || f[2] != "*" || f[3] != "*" || f[4] != "*" {
+        return None;
+    }
+    let fixed = |s: &str| s.parse::<u32>().is_ok();
+    let step = |s: &str| {
+        s.strip_prefix("*/")
+            .and_then(|n| n.parse::<u32>().ok())
+            .filter(|n| *n > 0)
+    };
+    match (f[0], f[1]) {
+        ("*", "*") => Some("1m".to_string()),
+        (m, "*") => match step(m) {
+            Some(n) => Some(format!("{}m", n)),
+            None if fixed(m) => Some("1h".to_string()),
+            None => None,
+        },
+        (m, h) if fixed(m) => match step(h) {
+            Some(n) => Some(format!("{}h", n)),
+            None if fixed(h) => Some("1d".to_string()),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// The loops as of `now_ms`. A self-paced loop is "waiting" until its wakeup
+/// time and "running" after it while the session works; once the session is
+/// seen idle past that time without a new wakeup, the loop has ended (the model
+/// didn't schedule another) and `st.wake_over` latches. Fixed-interval jobs
+/// count while the process that created them is the one running the session.
+fn loop_view(st: &mut Scan, reg: Option<&Registry>, now_ms: f64) -> LoopView {
+    let mut v = LoopView::default();
+    let started = reg.map_or(0.0, |r| r.started_ms);
+    if st.wake_ms > 0.0 && !st.wake_over {
+        if st.wake_ms > now_ms {
+            v.wake_in = Some((st.wake_ms - now_ms) / 1000.0);
+        } else {
+            let late = now_ms - st.wake_ms;
+            let working = reg.map_or(false, |r| r.status == "busy" || r.status == "waiting");
+            // due while no process had the session: Claude Code doesn't fire it late
+            let missed = started > st.wake_ms;
+            if !missed && (late <= WAKE_GRACE_MS || (working && late <= WAKE_RUN_MAX_MS)) {
+                v.running = true;
+            } else {
+                st.wake_over = true;
+            }
+        }
+    }
+    for c in &st.crons {
+        let other_process = started > 0.0 && c.made_ms + 5000.0 < started;
+        if !other_process && now_ms - c.made_ms <= CRON_MAX_AGE_MS {
+            v.every.push(cron_every(&c.cron).unwrap_or_default());
+        }
+    }
+    v
+}
+
+/// "12m", " 5m", "45s" — three characters (a wakeup is at most an hour away).
+fn fmt_wake(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 60 {
+        format!("{:>2}m", (s / 60).min(99))
+    } else {
+        format!("{:>2}s", s)
+    }
+}
+
+// -- line-2 pieces --
+
+/// The session title, shortened in steps as the terminal narrows. A name the
+/// user gave is bold; a generated one is not.
+fn title_item(title: &str, named: bool, g: &Glyphs) -> Item {
+    let paint = |cols: usize| {
+        format!(
+            "{}{}{}{}",
+            if named { BOLD } else { "" },
+            C_TITLE,
+            g.title(&truncate_cols(title, cols, g.ellipsis())),
+            RESET
+        )
+    };
+    let sizes = [(48, R_TITLE_LONG), (30, R_TITLE_MID), (18, R_TITLE)];
+    let mut cands = Vec::new();
+    let mut ranks = Vec::new();
+    for (i, (cols, rank)) in sizes.iter().enumerate() {
+        let text = paint(*cols);
+        // a title that already fits the next size has no step to take here
+        if sizes.get(i + 1).map(|(c, _)| paint(*c)).as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        cands.push(text);
+        ranks.push(*rank);
+    }
+    cands.push(String::new());
+    Item::steps(cands, ranks)
+}
+
+fn lamp_off(word: &str, g: &Glyphs) -> Item {
+    Item::optional(format!("{}{}{}", C_DIM, g.lamp(word, false), RESET), R_LAMP_OFF)
+}
+
+/// A lit lamp: dark bold capitals on a block of the lamp's color. The block is
+/// closed by RESET right after the label, so the background never runs on into
+/// whatever follows it on the line.
+fn lamp_on(word: &str, bg: &str, g: &Glyphs) -> String {
+    format!("{}{}{}{}{}", bg, C_INK, BOLD, g.lamp(word, true), RESET)
+}
+
+/// " GOAL  all tests pass and CI is…" → " GOAL " when narrow; dim "goal" when none.
+fn goal_item(goal: &str, g: &Glyphs) -> Item {
+    if goal.is_empty() {
+        return lamp_off("goal", g);
+    }
+    let head = lamp_on("goal", B_GOAL, g);
+    let full = format!(
+        "{} {}{}{}",
+        head,
+        C_NOTE,
+        truncate_cols(goal, 32, g.ellipsis()),
+        RESET
+    );
+    Item::steps(vec![full, head, String::new()], vec![R_GOAL_TEXT, R_LAMP_ON])
+}
+
+/// " LOOP  ⏳12m" waiting, " LOOP  running", " LOOP  5m" on an interval,
+/// with " +N" for further loops; dim "loop" when none. The detail is in the
+/// lamp's color (green for "running"), so it reads as part of the lamp.
+fn loop_item(v: &LoopView, g: &Glyphs) -> Item {
+    if v.count() == 0 {
+        return lamp_off("loop", g);
+    }
+    let head = lamp_on("loop", B_LOOP, g);
+    let mut detail = if let Some(secs) = v.wake_in {
+        format!(" {}{}{}{}", C_LOOP, g.hourglass(), fmt_wake(secs), RESET)
+    } else if v.running {
+        format!(" {}running{}", C_ON, RESET)
+    } else {
+        match v.every.iter().find(|e| !e.is_empty()) {
+            Some(every) => format!(" {}{}{}", C_LOOP, every, RESET),
+            None => String::new(),
+        }
+    };
+    if v.count() > 1 {
+        detail.push_str(&format!(" {}+{}{}", C_LOOP, v.count() - 1, RESET));
+    }
+    if detail.is_empty() {
+        return Item::optional(head, R_LAMP_ON);
+    }
+    Item::steps(
+        vec![format!("{}{}", head, detail), head, String::new()],
+        vec![R_LOOP_DETAIL, R_LAMP_ON],
+    )
+}
+
+fn rc_item(linked: bool, g: &Glyphs) -> Item {
+    if linked {
+        Item::optional(lamp_on("rc", B_RC, g), R_LAMP_ON)
+    } else {
+        lamp_off("rc", g)
+    }
+}
+
+/// Line 2's session part: the lamps, then the title. The lamps — goal, loop, rc;
+/// a dim word while off, a color block while a goal is pursued / a loop is armed /
+/// Remote Control is linked — come first so their place doesn't move with the
+/// title's length. The title, the longest and least-watched piece, goes last, so
+/// a narrow terminal cuts it from the end. `goal_loop` is None when
+/// there is no transcript to read those two from, `rc` when no registry record
+/// names the session: a lamp without a source is not drawn.
+fn session_sectors(
+    title: &str,
+    named: bool,
+    goal_loop: Option<(&str, &LoopView)>,
+    rc: Option<bool>,
+    g: &Glyphs,
+) -> Vec<Sector> {
+    let mut lamps = Sector::new(&g.dot());
+    if let Some((goal, loops)) = goal_loop {
+        lamps.push(goal_item(goal, g));
+        lamps.push(loop_item(loops, g));
+    }
+    if let Some(linked) = rc {
+        lamps.push(rc_item(linked, g));
+    }
+    let mut out = vec![lamps];
+    if !title.is_empty() {
+        out.push(Sector::one(title_item(title, named, g)));
+    }
+    out
+}
+
 // ---------------- main ----------------
 
 fn main() {
@@ -1890,9 +2737,41 @@ fn main() {
         .ok()
         .map(|t| t.as_secs_f64());
 
-    // ---- Two lines split by domain, each fitted to the terminal width ----
-    //   Claude (session): mode · context | 5h | 7d | elapsed · cost
-    //   Local  (machine): CPU · RAM · VM · host | dir | version | resume
+    // ---- session: title (payload), remote control (registry), goal + loop (transcript) ----
+    let reg = read_registry(&claude_dir().join("sessions"), sid);
+    // nothing to read from: the goal and loop lamps are not drawn at all
+    let scanned = !sid.is_empty() && !transcript.is_empty();
+    let mut scan = Scan::default();
+    let mut loops = LoopView::default();
+    if scanned {
+        let state = scan_state_path(sid);
+        scan = load_scan(&state);
+        let before = scan.clone();
+        scan_transcript(&mut scan, transcript, SCAN_SLICE);
+        loops = loop_view(&mut scan, reg.as_ref(), now.unwrap_or(0.0) * 1000.0);
+        if scan != before {
+            save_scan(&state, &scan);
+        }
+    }
+    // the name `claude --resume` lists: what /rename set, else the generated title.
+    // The payload has it; the transcript covers a Claude Code that doesn't send it.
+    let sent = d
+        .get("session_name")
+        .and_then(Json::as_str)
+        .map(clean_text)
+        .unwrap_or_default();
+    let (title, named) = if !sent.is_empty() {
+        let named = sent == scan.custom_title;
+        (sent, named)
+    } else if !scan.custom_title.is_empty() {
+        (scan.custom_title.clone(), true)
+    } else {
+        (scan.ai_title.clone(), false)
+    };
+
+    // ---- Two lines, each fitted to the terminal width ----
+    //   Claude budget:  mode · context | 5h | 7d | elapsed · cost
+    //   where / which:  CPU · RAM · VM · host | dir | goal · loop · rc | title | version
     // Every piece carries a drop rank (R_*): on a narrow terminal the lowest go first.
     let mut claude: Vec<Sector> = Vec::new();
 
@@ -1989,7 +2868,7 @@ fn main() {
     }
     claude.push(spend);
 
-    // ---- Local (machine) line: CPU · RAM · VM · host | dir | version | resume ----
+    // ---- where / which line: CPU · RAM · VM · host | dir | goal · loop · rc | title | version ----
     let mut local: Vec<Sector> = Vec::new();
 
     // machine sector first, live meters leading: CPU · RAM · VM at the very left
@@ -2021,20 +2900,20 @@ fn main() {
         R_DIR,
     )));
 
-    // version: build tag for cross-machine update checks
+    // which session: the goal / loop / rc lamps, then its title
+    local.extend(session_sectors(
+        &title,
+        named,
+        if scanned { Some((scan.goal.as_str(), &loops)) } else { None },
+        reg.as_ref().map(|r| r.rc),
+        &g,
+    ));
+
+    // version: build tag for cross-machine update checks (dim, far right)
     local.push(Sector::one(Item::optional(
         format!("{}v{}{}", C_DIM, VERSION, RESET),
         R_VERSION,
     )));
-
-    // resume: full command at the far right of the machine line (dim reference;
-    // the first thing to go on a narrow terminal, not the stats you watch).
-    if !sid.is_empty() {
-        local.push(Sector::one(Item::optional(
-            format!("{}claude --resume {}{}", C_DIM, sid, RESET),
-            R_RESUME,
-        )));
-    }
 
     let claude_line = fit_line(claude, width, &sep);
     let local_line = fit_line(local, width, &sep);
@@ -2458,6 +3337,15 @@ mod tests {
         all.push_str(&g.host("mac", false));
         all.push_str(&g.dot());
         all.push_str(g.hourglass());
+        all.push_str(&g.title("fix the parser"));
+        all.push_str(g.ellipsis());
+        let waiting = LoopView { wake_in: Some(725.0), ..LoopView::default() };
+        for s in session_sectors("fix the parser", true, Some(("all tests pass", &waiting)), Some(true), &g)
+            .iter()
+            .chain(session_sectors("", false, Some(("", &LoopView::default())), Some(false), &g).iter())
+        {
+            all.push_str(&s.render());
+        }
         assert!(all.is_ascii(), "{:?}", all);
         // and the unicode set still carries the glyphs
         assert!(bar(37.0, 10, &Glyphs::UNICODE).contains('█'));
@@ -2547,13 +3435,13 @@ mod tests {
                 ],
                 vec![10, 35],
             ));
-            let c = Sector::one(Item::optional("claude --resume abc".to_string(), 5));
+            let c = Sector::one(Item::optional("a long session title".to_string(), 5));
             vec![a, b, c]
         };
-        let full = "model . think on | 7d 33% used . 16% under pace ( 1d02h) | claude --resume abc";
+        let full = "model . think on | 7d 33% used . 16% under pace ( 1d02h) | a long session title";
         assert_eq!(fit_line(build(), None, sep), full);
         assert_eq!(fit_line(build(), Some(200), sep), full);
-        // 1st: the resume command goes, separator included
+        // 1st: the lowest rank goes, separator included
         assert_eq!(
             fit_line(build(), Some(full.len() - 1), sep),
             "model . think on | 7d 33% used . 16% under pace ( 1d02h)"
@@ -2619,5 +3507,543 @@ mod tests {
         let at_118 = visible(&line(Some(118)));
         assert!(at_118.contains("% under pace"), "pace words outlive think: {}", at_118);
         assert!(!at_118.contains("think on"), "{}", at_118);
+    }
+
+    // ---- session: title, goal, loop, remote control ----
+
+    #[test]
+    fn iso_timestamps_become_unix_ms() {
+        assert_eq!(iso_ms("1970-01-01T00:00:00Z"), Some(0.0));
+        assert_eq!(iso_ms("2000-03-01T00:00:00.5Z"), Some(951_868_800_500.0));
+        // a ScheduleWakeup result of that day said 15:28:00 KST == this instant
+        assert_eq!(iso_ms("2026-12-07T06:28:00.000Z"), Some(1_796_624_880_000.0));
+        assert_eq!(iso_ms("2026-12-07T05:28:53.551Z"), Some(1_796_621_333_551.0));
+        assert_eq!(iso_ms("2026-12-07"), None);
+        assert_eq!(iso_ms("2026-13-07T05:28:53Z"), None);
+        assert_eq!(iso_ms("not a timestamp at all"), None);
+    }
+
+    #[test]
+    fn text_is_cleaned_and_cut_by_columns() {
+        assert_eq!(clean_text("  fix\n\tthe   parser \r\n"), "fix the parser");
+        // an escape sequence in a title must not reach the terminal
+        assert_eq!(clean_text("a\x1b[31mb"), "a [31mb");
+        assert_eq!(truncate_cols("short", 10, "…"), "short");
+        assert_eq!(truncate_cols("abcdefghij", 6, "…"), "abcde…");
+        assert_eq!(truncate_cols("abcdefghij", 6, ".."), "abcd..");
+        // Hangul is two columns a syllable: 7 columns hold three of them and the mark
+        let cut = truncate_cols("한글제목입니다", 7, "…");
+        assert_eq!(cut, "한글제…");
+        assert_eq!(display_width(&cut), 7);
+        // no dangling space in front of the mark
+        assert_eq!(truncate_cols("ab cdef", 4, "…"), "ab…");
+    }
+
+    #[test]
+    fn json_strings_round_trip() {
+        for s in ["plain", "quote \" back \\ slash", "line\nbreak\ttab", "한글 🎯", "\u{1}"] {
+            let j = parse(&json_str(s)).unwrap();
+            assert_eq!(j.as_str(), Some(s));
+        }
+    }
+
+    // transcript lines in the exact shapes Claude Code 2.1.3xx writes
+    const T_AI: &str = r#"{"type":"ai-title","aiTitle":"Status line session lamps","sessionId":"s1"}"#;
+    const T_CUSTOM: &str = r#"{"type":"custom-title","customTitle":"statusline v2","sessionId":"s1"}"#;
+    const T_WAKE: &str = r#"{"parentUuid":"p","isSidechain":false,"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_w","type":"tool_result","content":"Next wakeup scheduled for 15:28:00 (in 3546s)."}]},"uuid":"u","timestamp":"2026-12-07T05:28:53.551Z","toolUseResult":{"scheduledFor":1796624880000,"clampedDelaySeconds":3600,"wasClamped":false},"sessionId":"s1"}"#;
+    const T_WAKE_STOP: &str = r#"{"parentUuid":"p","isSidechain":false,"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_x","type":"tool_result","content":"Loop stopped"}]},"uuid":"u","timestamp":"2026-12-07T05:29:04.193Z","toolUseResult":{"scheduledFor":0,"clampedDelaySeconds":0,"wasClamped":false,"stopped":true,"cancelledWakeups":1},"sessionId":"s1"}"#;
+    const T_CRON_CALL: &str = r#"{"parentUuid":"p","isSidechain":false,"message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_c","name":"CronCreate","input":{"cron":"*/5 * * * *","prompt":"/check-deploy","recurring":true},"caller":{"type":"direct"}}]},"type":"assistant","uuid":"u","timestamp":"2026-12-07T05:28:52.741Z","sessionId":"s1"}"#;
+    const T_CRON_MADE: &str = r#"{"parentUuid":"p","isSidechain":false,"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_c","type":"tool_result","content":"Scheduled recurring task 14c22577"}]},"uuid":"u","timestamp":"2026-12-07T05:28:53.579Z","toolUseResult":{"id":"14c22577","humanSchedule":"Every 5 minutes","recurring":true,"durable":false,"nextFireAt":1796621700000},"sessionId":"s1"}"#;
+    const T_CRON_ONESHOT: &str = r#"{"parentUuid":"p","isSidechain":false,"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_o","type":"tool_result","content":"Scheduled one-shot task aa11bb22"}]},"uuid":"u","timestamp":"2026-12-07T05:28:54.000Z","toolUseResult":{"id":"aa11bb22","humanSchedule":"17 3 31 12 *","recurring":false,"durable":false,"nextFireAt":1798654620000},"sessionId":"s1"}"#;
+    const T_CRON_DELETE: &str = r#"{"parentUuid":"p","isSidechain":false,"message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_d","name":"CronDelete","input":{"id":"14c22577"},"caller":{"type":"direct"}}]},"type":"assistant","uuid":"u","timestamp":"2026-12-07T05:29:04.300Z","sessionId":"s1"}"#;
+
+    fn goal_line(body: &str) -> String {
+        format!(
+            r#"{{"parentUuid":"p","isSidechain":false,"attachment":{{"type":"goal_status",{}}},"type":"attachment","uuid":"u","timestamp":"2026-12-07T05:30:00.000Z","sessionId":"s1"}}"#,
+            body
+        )
+    }
+
+    #[test]
+    fn transcript_records_set_titles() {
+        let mut st = Scan::default();
+        scan_line(&mut st, T_AI);
+        assert_eq!(st.ai_title, "Status line session lamps");
+        assert_eq!(st.custom_title, "");
+        scan_line(&mut st, T_CUSTOM);
+        assert_eq!(st.custom_title, "statusline v2");
+        // the generated title keeps being rewritten; it never touches the given name
+        scan_line(&mut st, T_AI);
+        assert_eq!(st.custom_title, "statusline v2");
+    }
+
+    #[test]
+    fn transcript_records_follow_the_goal() {
+        let mut st = Scan::default();
+        scan_line(&mut st, &goal_line(r#""met":false,"sentinel":true,"condition":"all tests pass""#));
+        assert_eq!(st.goal, "all tests pass");
+        // the evaluator said "not yet": still pursuing it
+        scan_line(&mut st, &goal_line(r#""met":false,"condition":"all tests pass","reason":"2 tests fail""#));
+        assert_eq!(st.goal, "all tests pass");
+        scan_line(&mut st, &goal_line(r#""met":true,"condition":"all tests pass","reason":"green","iterations":3,"durationMs":9000,"tokens":1200"#));
+        assert_eq!(st.goal, "");
+        // set again, then given up as impossible
+        scan_line(&mut st, &goal_line(r#""met":false,"sentinel":true,"condition":"ship\nit""#));
+        assert_eq!(st.goal, "ship it");
+        scan_line(&mut st, &goal_line(r#""met":false,"failed":true,"condition":"ship it","reason":"no access""#));
+        assert_eq!(st.goal, "");
+        // /goal clear writes a met sentinel
+        scan_line(&mut st, &goal_line(r#""met":false,"sentinel":true,"condition":"x""#));
+        scan_line(&mut st, &goal_line(r#""met":true,"sentinel":true,"condition":"x""#));
+        assert_eq!(st.goal, "");
+    }
+
+    #[test]
+    fn transcript_mentions_and_subagent_rows_are_not_records() {
+        let mut st = Scan::default();
+        // a tool result that quotes a goal record: the quotes are escaped inside
+        // the string, so it is not a record of this session
+        let quoted = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"t","type":"tool_result","content":"{\"attachment\":{\"type\":\"goal_status\",\"met\":false,\"condition\":\"fake\"},\"type\":\"attachment\"}"}]},"timestamp":"2026-12-07T05:30:00.000Z","toolUseResult":{"stdout":"{\"scheduledFor\":1796624880000,\"clampedDelaySeconds\":60}"}}"#;
+        scan_line(&mut st, quoted);
+        assert_eq!(st, Scan::default());
+        // a subagent's own goal / wakeup rows
+        let side = goal_line(r#""met":false,"sentinel":true,"condition":"subagent goal""#)
+            .replace("\"isSidechain\":false", "\"isSidechain\":true");
+        scan_line(&mut st, &side);
+        scan_line(&mut st, &T_WAKE.replace("\"isSidechain\":false", "\"isSidechain\":true"));
+        assert_eq!(st, Scan::default());
+        // some other tool's result that happens to carry a scheduledFor
+        scan_line(&mut st, r#"{"type":"user","timestamp":"2026-12-07T05:30:00.000Z","toolUseResult":{"scheduledFor":1796624880000}}"#);
+        assert_eq!(st.wake_ms, 0.0);
+        scan_line(&mut st, "not json \"goal_status\"");
+        assert_eq!(st, Scan::default());
+    }
+
+    #[test]
+    fn transcript_records_follow_the_loops() {
+        let mut st = Scan::default();
+        scan_line(&mut st, T_WAKE);
+        assert_eq!(st.wake_ms, 1_796_624_880_000.0);
+        st.wake_over = true;
+        // a new wakeup re-arms; the model's stop clears
+        scan_line(&mut st, T_WAKE);
+        assert!(!st.wake_over);
+        scan_line(&mut st, T_WAKE_STOP);
+        assert_eq!(st.wake_ms, 0.0);
+
+        // a fixed interval: the call carries the expression, the result the id
+        scan_line(&mut st, T_CRON_CALL);
+        assert_eq!(st.pend, vec![("toolu_c".to_string(), "*/5 * * * *".to_string())]);
+        scan_line(&mut st, T_CRON_MADE);
+        assert!(st.pend.is_empty());
+        assert_eq!(
+            st.crons,
+            vec![CronJob {
+                id: "14c22577".to_string(),
+                cron: "*/5 * * * *".to_string(),
+                made_ms: 1_796_621_333_579.0,
+            }]
+        );
+        // a one-shot reminder is not a loop
+        scan_line(&mut st, T_CRON_ONESHOT);
+        assert_eq!(st.crons.len(), 1);
+        scan_line(&mut st, T_CRON_DELETE);
+        assert!(st.crons.is_empty());
+        // the result without its call (read from mid-file): the tool's wording stands in
+        scan_line(&mut st, T_CRON_MADE);
+        assert_eq!(st.crons[0].cron, "Every 5 minutes");
+
+        // loops handed over by /clear
+        let mut carried = Scan::default();
+        scan_line(
+            &mut carried,
+            r#"{"attachment":{"type":"session_cron_carry","tasks":[{"id":"c1","cron":"7 * * * *","prompt":"p","createdAt":1,"recurring":true},{"id":"c2","cron":"0 9 1 1 *","prompt":"p","createdAt":1,"recurring":false}],"wakeup":{"prompt":"p","scheduledFor":1796624880000}},"type":"attachment","timestamp":"2026-12-07T05:30:00.000Z"}"#,
+        );
+        assert_eq!(carried.crons.len(), 1);
+        assert_eq!(carried.crons[0].id, "c1");
+        assert_eq!(carried.wake_ms, 1_796_624_880_000.0);
+    }
+
+    #[test]
+    fn transcript_is_read_incrementally() {
+        let p = std::env::temp_dir().join(format!("sl-scan-{}.jsonl", std::process::id()));
+        let path = p.to_str().unwrap();
+        let goal = goal_line(r#""met":false,"sentinel":true,"condition":"all tests pass""#);
+        let half = T_WAKE.len() / 2;
+        // two whole lines and half of a third, as a reader catches a writer mid-line
+        fs::write(&p, format!("{}\n{}\n{}", T_AI, goal, &T_WAKE[..half])).unwrap();
+        let mut st = Scan::default();
+        scan_transcript(&mut st, path, SCAN_SLICE);
+        assert_eq!(st.off as usize, T_AI.len() + goal.len() + 2);
+        assert_eq!((st.ai_title.as_str(), st.goal.as_str()), ("Status line session lamps", "all tests pass"));
+        assert_eq!(st.wake_ms, 0.0);
+        // nothing new: nothing changes
+        let same = st.clone();
+        scan_transcript(&mut st, path, SCAN_SLICE);
+        assert_eq!(st, same);
+        // the rest of the line arrives
+        let mut f = fs::File::options().append(true).open(&p).unwrap();
+        use std::io::Write;
+        write!(f, "{}\n", &T_WAKE[half..]).unwrap();
+        scan_transcript(&mut st, path, SCAN_SLICE);
+        assert_eq!(st.wake_ms, 1_796_624_880_000.0);
+        assert_eq!(st.off, fs::metadata(&p).unwrap().len());
+
+        // a shorter file under the same name is a different transcript: start over
+        fs::write(&p, format!("{}\n", T_CUSTOM)).unwrap();
+        scan_transcript(&mut st, path, SCAN_SLICE);
+        assert_eq!(st.custom_title, "statusline v2");
+        assert_eq!((st.goal.as_str(), st.wake_ms), ("", 0.0));
+
+        // a line longer than a whole read is stepped over, in as many reads as it
+        // takes, and the lines after it are still seen
+        let huge = format!("{{\"type\":\"user\",\"blob\":\"{}\"}}", "x".repeat(1000));
+        fs::write(&p, format!("{}\n{}\n{}\n", T_AI, huge, goal)).unwrap();
+        let mut st = Scan::default();
+        let len = fs::metadata(&p).unwrap().len();
+        for _ in 0..200 {
+            if st.off == len {
+                break;
+            }
+            scan_transcript(&mut st, path, 300);
+        }
+        assert_eq!(st.off, len);
+        assert!(!st.skip);
+        assert_eq!((st.ai_title.as_str(), st.goal.as_str()), ("Status line session lamps", "all tests pass"));
+
+        // a missing file leaves the state alone
+        let _ = fs::remove_file(&p);
+        let kept = st.clone();
+        scan_transcript(&mut st, path, SCAN_SLICE);
+        assert_eq!(st, kept);
+    }
+
+    #[test]
+    fn scan_state_round_trips() {
+        let st = Scan {
+            path: "C:\\Users\\me\\.claude\\projects\\p\\s.jsonl".to_string(),
+            off: 123_456_789_012,
+            skip: true,
+            custom_title: "say \"hi\"".to_string(),
+            ai_title: "상태창 설정".to_string(),
+            goal: "all tests pass".to_string(),
+            wake_ms: 1_796_624_880_000.0,
+            wake_over: true,
+            crons: vec![CronJob {
+                id: "14c22577".to_string(),
+                cron: "*/5 * * * *".to_string(),
+                made_ms: 1_796_621_333_579.0,
+            }],
+            pend: vec![("toolu_c".to_string(), "7 * * * *".to_string())],
+        };
+        assert_eq!(scan_from_json(&parse(&scan_to_json(&st)).unwrap()), st);
+        assert_eq!(scan_from_json(&parse(&scan_to_json(&Scan::default())).unwrap()), Scan::default());
+        // a state file from nowhere reads as "nothing known"
+        assert_eq!(scan_from_json(&parse("{}").unwrap()), Scan::default());
+        assert_eq!(scan_state_path("abc").file_name().unwrap(), "abc.scan.json");
+    }
+
+    #[test]
+    fn registry_names_the_live_process() {
+        let dir = std::env::temp_dir().join(format!("sl-reg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // a crashed process of session X left its record; the live one started later
+        fs::write(dir.join("100.json"), r#"{"pid":100,"sessionId":"X","startedAt":1000,"status":"idle","bridgeSessionId":"cse_old"}"#).unwrap();
+        fs::write(dir.join("200.json"), r#"{"pid":200,"sessionId":"X","startedAt":2000,"status":"busy","bridgeSessionId":null}"#).unwrap();
+        fs::write(dir.join("300.json"), r#"{"pid":300,"sessionId":"Y","startedAt":3000,"bridgeSessionId":"cse_01ABC"}"#).unwrap();
+        // mentions X without being its record
+        fs::write(dir.join("400.json"), r#"{"pid":400,"sessionId":"Z","startedAt":9000,"hostSessionId":"X"}"#).unwrap();
+        fs::write(dir.join("200.abc.key"), "X").unwrap();
+        fs::write(dir.join("500.json"), "{ torn").unwrap();
+
+        let x = read_registry(&dir, "X").unwrap();
+        assert_eq!(x, Registry { rc: false, status: "busy".to_string(), started_ms: 2000.0 });
+        let y = read_registry(&dir, "Y").unwrap();
+        assert!(y.rc);
+        assert_eq!(y.status, "");
+        assert_eq!(read_registry(&dir, "nobody"), None);
+        assert_eq!(read_registry(&dir, ""), None);
+        assert_eq!(read_registry(&dir.join("missing"), "X"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cron_intervals() {
+        assert_eq!(cron_every("*/5 * * * *").as_deref(), Some("5m"));
+        assert_eq!(cron_every("* * * * *").as_deref(), Some("1m"));
+        assert_eq!(cron_every("7 * * * *").as_deref(), Some("1h"));
+        assert_eq!(cron_every("7 */2 * * *").as_deref(), Some("2h"));
+        assert_eq!(cron_every("57 8 * * *").as_deref(), Some("1d"));
+        assert_eq!(cron_every("0 9 * * 1-5"), None); // weekdays: not a plain interval
+        assert_eq!(cron_every("*/0 * * * *"), None);
+        assert_eq!(cron_every("Every 5 minutes"), None);
+    }
+
+    #[test]
+    fn loop_view_follows_the_wakeup() {
+        let now = 1_000_000_000.0;
+        let reg = |status: &str, started: f64| Registry {
+            rc: false,
+            status: status.to_string(),
+            started_ms: started,
+        };
+        let armed = |at: f64| Scan { wake_ms: at, ..Scan::default() };
+
+        // waiting: the countdown, whatever the session is doing meanwhile
+        let mut st = armed(now + 725_000.0);
+        let v = loop_view(&mut st, Some(&reg("busy", 1.0)), now);
+        assert_eq!((v.wake_in, v.running, v.count()), (Some(725.0), false, 1));
+        // just due: on its way in, even with nothing to ask
+        let mut st = armed(now - 5_000.0);
+        assert!(loop_view(&mut st, None, now).running);
+        assert!(!st.wake_over);
+        // due a while ago and the session is working: that is the iteration
+        let mut st = armed(now - 300_000.0);
+        assert!(loop_view(&mut st, Some(&reg("busy", 1.0)), now).running);
+        assert!(loop_view(&mut st, Some(&reg("waiting", 1.0)), now).running);
+        assert!(!st.wake_over);
+        // idle after it: the model scheduled nothing further — the loop has ended,
+        // and a later busy turn is not mistaken for it
+        let v = loop_view(&mut st, Some(&reg("idle", 1.0)), now);
+        assert_eq!(v.count(), 0);
+        assert!(st.wake_over);
+        assert_eq!(loop_view(&mut st, Some(&reg("busy", 1.0)), now).count(), 0);
+        // due while no process had the session: it never fires
+        let mut st = armed(now - 5_000.0);
+        assert_eq!(loop_view(&mut st, Some(&reg("busy", now - 1_000.0)), now).count(), 0);
+        // nothing scheduled
+        assert_eq!(loop_view(&mut Scan::default(), None, now), LoopView::default());
+    }
+
+    #[test]
+    fn loop_view_counts_this_process_cron_jobs() {
+        let now = 40.0 * 86_400_000.0;
+        let job = |id: &str, cron: &str, made: f64| CronJob {
+            id: id.to_string(),
+            cron: cron.to_string(),
+            made_ms: made,
+        };
+        let mut st = Scan {
+            crons: vec![
+                job("old-process", "*/5 * * * *", now - 7_200_000.0),
+                job("live", "*/10 * * * *", now - 60_000.0),
+                job("odd", "0 9 * * 1-5", now - 30_000.0),
+                job("expired", "7 * * * *", now - 31.0 * 86_400_000.0),
+            ],
+            ..Scan::default()
+        };
+        let started = now - 3_600_000.0;
+        let reg = Registry { rc: false, status: "idle".to_string(), started_ms: started };
+        // jobs die with the process that made them, and after 30 days
+        let v = loop_view(&mut st, Some(&reg), now);
+        assert_eq!(v.every, vec!["10m".to_string(), String::new()]);
+        assert_eq!(v.count(), 2);
+        // without a registry record there is no process start to compare against
+        assert_eq!(loop_view(&mut st, None, now).every.len(), 3);
+    }
+
+    #[test]
+    fn lamps_render_lit_and_unlit() {
+        let u = Glyphs::UNICODE;
+        let a = Glyphs::ASCII;
+        let show = |it: Item| visible(it.text());
+        // with the colors stripped: a lit lamp is capitals, padded for its color
+        // block (bracketed in ASCII); an unlit one is the bare lower-case word
+        assert_eq!(show(goal_item("", &u)), "goal");
+        assert_eq!(show(goal_item("", &a)), "goal");
+        assert_eq!(show(goal_item("all tests pass", &u)), " GOAL  all tests pass");
+        assert_eq!(show(goal_item("all tests pass", &a)), "[GOAL] all tests pass");
+        let long = "every test in the suite passes and CI is green on main";
+        // the condition gets 32 columns (one fewer when the cut lands after a space)
+        let cut = show(goal_item(long, &u));
+        assert_eq!(cut, " GOAL  every test in the suite passes…");
+
+        let waiting = LoopView { wake_in: Some(725.0), ..LoopView::default() };
+        let running = LoopView { running: true, ..LoopView::default() };
+        let every = LoopView { every: vec!["5m".to_string()], ..LoopView::default() };
+        let both = LoopView { wake_in: Some(45.0), every: vec![String::new(), "1h".to_string()], ..LoopView::default() };
+        let odd = LoopView { every: vec![String::new()], ..LoopView::default() };
+        assert_eq!(show(loop_item(&LoopView::default(), &u)), "loop");
+        assert_eq!(show(loop_item(&waiting, &u)), " LOOP  ⏳12m");
+        assert_eq!(show(loop_item(&waiting, &a)), "[LOOP] ~12m");
+        assert_eq!(show(loop_item(&running, &u)), " LOOP  running");
+        assert_eq!(show(loop_item(&running, &a)), "[LOOP] running");
+        assert_eq!(show(loop_item(&every, &u)), " LOOP  5m");
+        assert_eq!(show(loop_item(&both, &u)), " LOOP  ⏳45s +2");
+        assert_eq!(show(loop_item(&odd, &u)), " LOOP ");
+        // the countdown keeps its width as it runs down
+        for s in [3599.0, 600.0, 61.0, 59.0, 9.0, 0.0] {
+            assert_eq!(fmt_wake(s).len(), 3, "{}", s);
+        }
+        assert_eq!((fmt_wake(3599.0), fmt_wake(61.0), fmt_wake(59.0)), ("59m".to_string(), " 1m".to_string(), "59s".to_string()));
+
+        assert_eq!(show(rc_item(true, &u)), " RC ");
+        assert_eq!(show(rc_item(false, &u)), "rc");
+        assert_eq!(show(rc_item(true, &a)), "[RC]");
+        assert_eq!(show(rc_item(false, &a)), "rc");
+
+        // a lamp with no source to read is not drawn
+        let s = session_sectors("t", false, None, None, &u);
+        assert_eq!(visible(&render_line(&s, " | ")), "💬 t");
+        let s = session_sectors("", false, None, Some(false), &u);
+        assert_eq!(visible(&render_line(&s, " | ")), "rc");
+    }
+
+    /// The text drawn while a background color is on, one string per block, and
+    /// whether the string ends with a background still on (it would then run on
+    /// across the rest of the line).
+    fn blocks(s: &str) -> (Vec<String>, bool) {
+        let mut out: Vec<String> = Vec::new();
+        let mut on = false;
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                if on {
+                    out.last_mut().unwrap().push(c);
+                }
+                continue;
+            }
+            assert_eq!(chars.next(), Some('['), "only CSI sequences are printed: {:?}", s);
+            let mut params = String::new();
+            for d in chars.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    assert_eq!(d, 'm', "only SGR sequences are printed: {:?}", s);
+                    break;
+                }
+                params.push(d);
+            }
+            if params == "0" {
+                on = false;
+            } else if params.starts_with("48;") {
+                assert!(!on, "a block opened inside a block: {:?}", s);
+                on = true;
+                out.push(String::new());
+            }
+        }
+        (out, on)
+    }
+
+    #[test]
+    fn lit_lamps_are_color_blocks_that_end_with_the_label() {
+        let waiting = LoopView { wake_in: Some(725.0), every: vec!["1d".to_string()], ..LoopView::default() };
+        let off = LoopView::default();
+        for (g, labels) in [
+            (Glyphs::UNICODE, [" GOAL ", " LOOP ", " RC "]),
+            (Glyphs::ASCII, ["[GOAL]", "[LOOP]", "[RC]"]),
+        ] {
+            // every form a lit lamp can shrink to: the block holds the label and
+            // nothing else — the detail after it is back on the normal background
+            let lit = [goal_item("all tests pass", &g), loop_item(&waiting, &g), rc_item(true, &g)];
+            for (it, label) in lit.iter().zip(labels) {
+                for cand in it.cands.iter().filter(|c| !c.is_empty()) {
+                    assert_eq!(blocks(cand), (vec![label.to_string()], false), "{:?}", cand);
+                    assert!(cand.contains(C_INK) && cand.contains(BOLD), "{:?}", cand);
+                }
+            }
+            for (it, bg) in lit.iter().zip([B_GOAL, B_LOOP, B_RC]) {
+                assert!(it.cands[0].starts_with(bg), "{:?}", it.cands[0]);
+            }
+            // an unlit lamp has no block: it is the dim word and nothing more
+            for it in [goal_item("", &g), loop_item(&off, &g), rc_item(false, &g)] {
+                assert_eq!(blocks(it.text()), (Vec::new(), false));
+                assert!(it.text().starts_with(C_DIM), "{:?}", it.text());
+            }
+            // on the assembled line, at any width: three blocks, each closed, down
+            // to the columns the bare labels need (22, or 20 in ASCII); below that
+            // they leave together
+            let sep = format!(" {}|{} ", C_SEP, RESET);
+            let need = labels.iter().map(|l| display_width(l)).sum::<usize>() + 2 * display_width(&g.dot());
+            assert_eq!(need, if g.ascii { 20 } else { 22 });
+            for width in [None, Some(100), Some(60), Some(need), Some(need - 1), Some(5)] {
+                let mut v = session_sectors("fix the parser", true, Some(("all tests pass", &waiting)), Some(true), &g);
+                v.push(Sector::one(Item::optional(format!("{}v26.12.07{}", C_DIM, RESET), R_VERSION)));
+                let line = fit_line(v, width, &sep);
+                let want: Vec<String> = match width {
+                    Some(w) if w < need => Vec::new(),
+                    _ => labels.iter().map(|l| l.to_string()).collect(),
+                };
+                assert_eq!(blocks(&line), (want, false), "width {:?}: {:?}", width, line);
+            }
+        }
+        // the label's columns are what the layout counts: the padded or bracketed word
+        assert_eq!(display_width(rc_item(true, &Glyphs::UNICODE).text()), 4);
+        assert_eq!(display_width(rc_item(true, &Glyphs::ASCII).text()), 4);
+        assert_eq!(display_width(goal_item("x", &Glyphs::UNICODE).text()), 6 + 2);
+    }
+
+    #[test]
+    fn title_shrinks_in_steps() {
+        let u = Glyphs::UNICODE;
+        let long = "kinggunil/claude-code-addons 상태창 설정 그리고 아주 긴 제목의 나머지 부분";
+        let it = title_item(long, false, &u);
+        // "💬 " + the title cut to 48 / 30 / 18 columns (a two-column syllable that
+        // would straddle the limit leaves one column unused), then nothing
+        let shown: Vec<String> = it.cands.iter().map(|c| visible(c)).collect();
+        assert_eq!(
+            shown,
+            vec![
+                "💬 kinggunil/claude-code-addons 상태창 설정 그리고…",
+                "💬 kinggunil/claude-code-addons…",
+                "💬 kinggunil/claude-…",
+                "",
+            ]
+        );
+        assert!(it.cands.iter().zip([51usize, 33, 21, 0]).all(|(c, max)| display_width(c) <= max));
+        assert_eq!(it.ranks, vec![R_TITLE_LONG, R_TITLE_MID, R_TITLE]);
+        // a title that already fits has no shorter forms to step through
+        let it = title_item("fix parser", true, &u);
+        assert_eq!(it.cands.len(), 2);
+        assert_eq!(visible(&it.cands[0]), "💬 fix parser");
+        assert!(it.cands[0].starts_with(BOLD), "a given name is bold");
+        assert!(!title_item("fix parser", false, &u).cands[0].contains(BOLD));
+        let it = title_item("a title of twenty-five col", false, &u);
+        assert_eq!(it.ranks, vec![R_TITLE_MID, R_TITLE]);
+    }
+
+    #[test]
+    fn line_two_sheds_unlit_lamps_first_and_lit_ones_last() {
+        let g = Glyphs::UNICODE;
+        let dot = g.dot();
+        let sep = format!(" {}|{} ", C_SEP, RESET);
+        let line = |goal: &str, loops: &LoopView, rc: bool, width: Option<usize>| {
+            let mut machine = Sector::new(&dot);
+            for (label, rank) in [("CPU", R_CPU), ("RAM", R_RAM), ("VM", R_VM)] {
+                machine.push(Item::optional(format!("{}  10%", label), rank));
+            }
+            machine.push(Item::optional(g.host("my-mac", false), R_HOST));
+            let mut v = vec![machine, Sector::one(Item::optional("claude-code-addons".to_string(), R_DIR))];
+            v.extend(session_sectors(
+                "kinggunil/claude-code-addons 상태창 설정",
+                false,
+                Some((goal, loops)),
+                Some(rc),
+                &g,
+            ));
+            v.push(Sector::one(Item::optional("v26.12.07".to_string(), R_VERSION)));
+            visible(&fit_line(v, width, &sep))
+        };
+        let off = LoopView::default();
+        let full = line("", &off, false, None);
+        assert!(full.ends_with("| claude-code-addons | goal · loop · rc | 💬 kinggunil/claude-code-addons 상태창 설정 | v26.12.07"), "{}", full);
+        // one column short: the three unlit lamps leave together, nothing else moves
+        let w = display_width(&full);
+        let tight = line("", &off, false, Some(w - 1));
+        assert!(tight.ends_with("| claude-code-addons | 💬 kinggunil/claude-code-addons 상태창 설정 | v26.12.07"), "{}", tight);
+        // lit lamps stay while the title shortens and the machine numbers go
+        let waiting = LoopView { wake_in: Some(725.0), ..LoopView::default() };
+        for width in [140usize, 120, 100, 80, 60, 40] {
+            let l = line("all tests pass", &waiting, true, Some(width));
+            assert!(display_width(&l) <= width, "width {}: {}", width, l);
+            assert!(l.contains(" GOAL ") && l.contains(" LOOP ") && l.contains(" RC "), "width {}: {}", width, l);
+        }
+        let l = line("all tests pass", &waiting, true, Some(120));
+        assert!(l.contains("💬 kinggunil/") && l.contains(" LOOP  ⏳12m"), "{}", l);
+        // unlit and lit side by side: only the lit one changes shape
+        let l = line("", &waiting, false, None);
+        assert!(l.ends_with("| goal ·  LOOP  ⏳12m · rc | 💬 kinggunil/claude-code-addons 상태창 설정 | v26.12.07"), "{}", l);
+        // with one lamp lit, the unlit two still go as a pair
+        let l = line("", &off, true, Some(w - 1));
+        assert!(l.contains("|  RC  |") && !l.contains("goal") && !l.contains("loop"), "{}", l);
     }
 }

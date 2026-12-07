@@ -97,22 +97,31 @@ path for your machine — the example is only a manual-setup reference. (The
 
 ## 1. Status line
 
-Two lines under the prompt, split by domain — your **Claude session** on top,
-**this machine** below:
+Two lines under the prompt — your **Claude budget** on top, **where you are and
+which session this is** below:
 
 ```
 Opus 4.8 (1M) · ⚡xhigh · think on | 🟢 █░░░░░░░░░ 126.5K/1M ( 12.7%) | 5h   9% ⏳3h 54m | 7d  23% used ·  5% over pace ( 8h24m) · ⏳5d 17h | 4h 31m · $2.74
-CPU  10% · RAM  56% · VM  62% · 🏠 my-mac | mydir | v26.11.15 | claude --resume <sid>
+CPU  10% · RAM  56% · VM  62% · 🏠 my-mac | mydir | goal · loop · rc | 💬 fix the flaky parser test | v26.12.07
+```
+
+With a `/goal` set, a `/loop` waiting for its next wakeup and Remote Control
+linked, the three lamps light up — each turns from a dim word into a solid
+block of color (bright aquamarine, dark teal, blue; the extra space on each side of `GOAL`
+below is the block's padding):
+
+```
+CPU  10% · RAM  56% · VM  62% · 🏠 my-mac | mydir |  GOAL  all tests pass and CI is green ·  LOOP  ⏳12m ·  RC  | 💬 fix the flaky parser test | v26.12.07
 ```
 
 On an SSH session the host segment turns orange and switches icon, so the whole
 bottom line reads as "the box this session is really on":
 
 ```
-CPU  10% · RAM  56% · VM   0% · 🌐 ip-10-0-1-23 | mydir | v26.11.15 | claude --resume <sid>
+CPU  10% · RAM  56% · VM   0% · 🌐 ip-10-0-1-23 | mydir | goal · loop · rc | 💬 fix the flaky parser test | v26.12.07
 ```
 
-- **Line 1 — Claude session**: model, effort, thinking toggle, context gauge,
+- **Line 1 — Claude budget**: model, effort, thinking toggle, context gauge,
   then Claude.ai rate-limit usage (Pro/Max) — each window as `used%` plus a reset
   countdown behind an ⏳. The 7-day window adds a **weekly pace** in plain words:
   `N% over pace` (burning faster than the even reset-to-reset line) or
@@ -122,12 +131,15 @@ CPU  10% · RAM  56% · VM   0% · 🌐 ip-10-0-1-23 | mydir | v26.11.15 | claud
   Without rate-limit data (API-key sessions) the week is assumed to reset
   Saturday 04:00 KST, the author's plan; set `STATUSLINE_WEEK_ANCHOR` to the
   Unix seconds of any reset instant of yours to change that.
-- **Line 2 — this machine**: CPU/RAM/VM first (the only live-changing values, so
-  they get the leftmost first-read spot), then the machine **host** (🏠 cyan =
-  local, 🌐 orange = SSH remote — the hostname comes from wherever the status line
-  runs, so under SSH it names the remote box), the working dir, a `vYY.MM.DD`
-  build tag (compare it against the repo to spot stale machines), and the full
-  `claude --resume` command at the far right.
+- **Line 2 — where / which session**: CPU/RAM/VM first (the only live-changing
+  values, so they get the leftmost first-read spot), then the machine **host**
+  (🏠 cyan = local, 🌐 orange = SSH remote — the hostname comes from wherever the
+  status line runs, so under SSH it names the remote box) and the working dir;
+  then the **goal · loop · rc lamps** (below), the **session title** (the name
+  `claude --resume` lists), and a `vYY.MM.DD` build tag at the far right
+  (compare it against the repo to spot stale machines). The lamps sit before
+  the title so their place doesn't move with its length; the title goes last,
+  so a narrow terminal cuts it from the end.
 
 All stats come from direct syscalls (macOS `mach`/`sysctl`, Linux `/proc`,
 Windows `kernel32`) — no subprocesses, ~2–5 ms per refresh. CPU counters are
@@ -144,6 +156,49 @@ The host turns 🌐 when the shell descends from `sshd`/`mosh-server`/an SSM
 session or the box is an EC2 instance (DMI vendor or the default `ip-A-B-C-D`
 hostname), so a tmux server or service manager that dropped the `SSH_*`
 variables doesn't make a remote box look local.
+
+### Session title and the goal / loop / rc lamps
+
+The title on line 2 is the name `claude --resume` lists for the session. Claude
+Code generates one after the first exchange; **`/rename <name>`** in the session
+(or `claude -n <name>` at launch) replaces it with yours, which is then shown
+bold. It is cut to 48 columns, less on a narrow terminal.
+
+`goal` · `loop` · `rc` are lamps, and on and off differ in shape, not just in
+hue, so the state is seen from the corner of the eye and survives a screenshot
+without color:
+
+- **off** — the bare word in dim gray, lower case: `goal`
+- **on** — a solid block of the lamp's color holding the word in dark bold
+  capitals, padded by a space each side: `GOAL` on bright
+  aquamarine, `LOOP` on dark teal, `RC` on blue. What the lamp has to say follows the block on the
+  normal background.
+
+| lamp | off | on | means |
+|---|---|---|---|
+| goal | `goal` | `GOAL` `every test in the suite passes…` | a `/goal` is being pursued — its condition follows; cleared, achieved or given up turns it off |
+| loop | `loop` | `LOOP` `⏳12m` | a self-paced `/loop` is waiting, 12 minutes to its next wakeup |
+| | | `LOOP` `running` | that wakeup has fired and the session is working through the iteration |
+| | | `LOOP` `5m` | a fixed-interval `/loop 5m …` (a recurring scheduled job) is armed; `+N` counts further loops |
+| rc | `rc` | `RC` | Remote Control (`/remote-control`, `--remote-control`) is linked |
+
+So `goal ·  LOOP  ⏳12m +1 · rc` reads: no goal, two loops armed (one wakes in
+12 minutes), Remote Control not linked.
+
+Claude Code doesn't put any of the three in the status-line payload, so they are
+read from what it keeps on disk: the session registry
+(`~/.claude/sessions/<pid>.json`) for rc, the session transcript for goal and
+loop. The transcript is read incrementally — only the bytes appended since the
+previous refresh, the position cached in
+`~/.claude/.statusline-cpu/<session>.scan.json` — so the cost stays at a
+fraction of a millisecond however long the session gets (a 33 MB transcript met
+for the first time takes ~20 ms, once). A lamp whose source is missing (an older
+Claude Code without the registry, say) is not drawn rather than shown as off.
+
+These files are not a documented interface, so the lamps are a best-effort
+reading of them: a loop you cancel by hand keeps counting down until its
+wakeup time, and a fixed-interval loop is assumed alive for as long as the
+process that created it runs.
 
 ### Glyphs: emoji or plain ASCII (garbled / shifting text)
 
@@ -174,11 +229,13 @@ Windows: `"command": "\"C:/Users/you/.claude/statusline-rs.exe\" --ascii"`.
 | `⚡max` effort | `eff max` |
 | `⏳3d 14h` reset countdown | `~3d 14h` |
 | `🏠 host` / `🌐 host` | `@host` / `ssh:host` |
+| `💬 title`, cut with `…` | `title`, cut with `..` |
+| `GOAL` / `LOOP` / `RC` color blocks when on, `goal` / `loop` / `rc` off | `[GOAL]` / `[LOOP]` / `[RC]` when on (bracketed capitals on the same color blocks), lower case off |
 | `·` within a sector | `,` |
 
 ```
 Fable 5.1, eff max, think on | [#.........] 136.8K/1M ( 13.6%) | 5h  11% ~0h 42m | 7d  33% used, 15% under pace (23h31m), ~3d 14h | 23h 13m, $539.75
-CPU  16%, RAM  54%, VM  29%, ssh:ip-172-31-16-160 | accounts | v26.11.15 | claude --resume <sid>
+CPU  16%, RAM  54%, VM  29%, ssh:ip-172-31-16-160 | accounts | [GOAL] all tests pass and CI is green, [LOOP] ~12m, rc | fix the flaky parser test | v26.12.07
 ```
 
 **Every value that changes between refreshes has a fixed width**, in both
@@ -192,16 +249,18 @@ along, and a cell-diffing layer repaints only the digits that changed.
 
 Claude Code passes the terminal size in `COLUMNS`, and each line is fitted to it
 (2 columns are left for Claude Code's own framing) by shedding pieces in a fixed
-order until it fits: the resume command, the pace time in parentheses, cost,
-version, elapsed, `think`, the pace words, VM, effort, the 5h countdown, the
-gauge, the 7d countdown, RAM, dir, then the token count (its percentage stays).
-Nothing wraps, and the budget numbers are the last to go. `--width N` (or
+order until it fits. Line 1: the pace time in parentheses, cost, elapsed,
+`think`, the pace words, effort, the 5h countdown, the gauge, the 7d countdown,
+then the token count (its percentage stays). Line 2: the unlit lamps (together),
+the title down to 30 columns, the goal's condition, version, the title down to
+18, VM, the loop detail, the title, RAM, dir, host, CPU, and only then a lit
+lamp. Nothing wraps, and the budget numbers and lit lamps are the last to go. `--width N` (or
 `STATUSLINE_WIDTH`) overrides the detected width; `--width 0` never shortens.
 In a 120-column window the lines above become:
 
 ```
 Fable 5.1 · ⚡max | 🟢 █░░░░░░░░░ 136.8K/1M ( 13.7%) | 5h  11% ⏳0h 41m | 7d  33% used · 16% under pace · ⏳3d 13h
-CPU  23% · RAM  78% · VM  77% · 🏠 my-mac | mydir | v26.11.15
+CPU  23% · RAM  78% · VM  77% · 🏠 my-mac | mydir | goal · loop · rc | 💬 fix the flaky parser test | v26.12.07
 ```
 
 ---
