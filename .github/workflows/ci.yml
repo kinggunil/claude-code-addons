@@ -82,6 +82,23 @@ jobs:
           out=$(payload 11 136779 5.37 | STATUSLINE_GPU=off ./statusline-rs --ascii --width 0 | strip)
           echo "$out" | grep -q 'CPU' || { echo "CPU meter missing: $out"; exit 1; }
           if echo "$out" | grep -q 'GPU'; then echo "STATUSLINE_GPU=off still drew a GPU: $out"; exit 1; fi
+          # update notice: a recorded newer version follows the tag; =off hides it
+          mkdir -p "$HOME/.claude"
+          printf '{"t": %s, "latest": "99.1.1"}' "$(date +%s)" > "$HOME/.claude/.statusline-update.json"
+          out=$(payload 11 136779 5.37 | ./statusline-rs --ascii --width 0 | strip)
+          echo "$out" | grep -q '\^99\.1\.1' || { echo "update marker missing: $out"; exit 1; }
+          out=$(payload 11 136779 5.37 | STATUSLINE_UPDATE_CHECK=off ./statusline-rs --ascii --width 0 | strip)
+          if echo "$out" | grep -q '99\.1\.1'; then echo "STATUSLINE_UPDATE_CHECK=off still showed it: $out"; exit 1; fi
+          # a due check runs in the background: even with a URL that never answers
+          # (curl waits its full 20 s), the refresh returns at once through a pipe
+          rm -f "$HOME/.claude/.statusline-update.json"
+          start=$(date +%s)
+          payload 11 136779 5.37 | STATUSLINE_UPDATE_URL=http://10.255.255.1/x ./statusline-rs | cat > /dev/null
+          took=$(( $(date +%s) - start )); echo "due update check: refresh took ${took}s"
+          [ "$took" -lt 8 ] || { echo "the update check held the refresh up"; exit 1; }
+          [ -f "$HOME/.claude/.statusline-update.json" ] || { echo "no update state written"; exit 1; }
+          # the real check (needs the network; reported, not required)
+          ./statusline-rs --update-check; echo "update state: $(cat "$HOME/.claude/.statusline-update.json")"
 
   installer:
     strategy:

@@ -137,12 +137,14 @@ CPU  10% · RAM  56% · VM   0% · 🌐 ip-10-0-1-23 | mydir | goal · loop · r
   status line runs, so under SSH it names the remote box) and the working dir;
   then the **goal · loop · rc lamps** (below), the **session title** (the name
   `claude --resume` lists), and a `vYY.MM.DD` build tag at the far right
-  (compare it against the repo to spot stale machines). The lamps sit before
+  (compare it against the repo to spot stale machines; a newer one in the repo
+  adds a blue `↑YY.MM.DD`, see below). The lamps sit before
   the title so their place doesn't move with its length; the title goes last,
   so a narrow terminal cuts it from the end.
 
 All stats come from direct syscalls (macOS `mach`/`sysctl`, Linux `/proc`,
-Windows `kernel32`) — no subprocesses (the GPU on macOS excepted), ~2–5 ms per
+Windows `kernel32`) — no subprocesses (the GPU on macOS and the 6-hourly update
+check excepted), ~2–5 ms per
 refresh. CPU counters are cached per session
 (`~/.claude/.statusline-cpu/<session>.json`), so several Claude Code sessions
 refreshing at once don't reset each other's measurement interval or slow each
@@ -168,6 +170,20 @@ polling never wakes it: it reads 0%, or the segment is left out when an Intel
 iGPU — which has no counter to read — sits beside it. `STATUSLINE_GPU=off` hides the segment;
 `STATUSLINE_GPU=pdh` (Windows) uses the counters only and never touches the
 driver, which keeps a laptop's sleeping NVIDIA GPU asleep.
+
+**Update notice** — when the repo's `main` carries a newer `VERSION` than the
+build you are running, a blue `↑26.12.12` (`^26.12.12` in ASCII) follows the
+version tag, and it goes away as soon as you reinstall. The refresh itself never
+goes online: at most every 6 hours it starts a copy of itself in the background
+(`statusline-rs --update-check`, no waiting, no inherited pipes) that asks
+`raw.githubusercontent.com` once with `curl` for the first 16 KB of
+`statusline.rs` and records the version it finds in
+`~/.claude/.statusline-update.json`. Offline, behind a proxy that blocks it, or
+without `curl` (Windows 10 1803+, macOS and most Linux have it), there is simply
+no marker. `STATUSLINE_UPDATE_CHECK=off` turns it off — no request, no marker;
+`STATUSLINE_UPDATE_URL` (http/https) points it at a fork's `statusline.rs`.
+It only tells: it never downloads or installs anything — updating is the install
+one-liner, run by you.
 
 The context count comes from the payload Claude Code sends: `total_input_tokens`,
 then `current_usage`, then `used_percentage`, each accepted only if it fits the
@@ -275,7 +291,7 @@ order until it fits. Line 1: the pace time in parentheses, cost, elapsed,
 `think`, the pace words, effort, the 5h countdown, the gauge, the 7d countdown,
 then the token count (its percentage stays). Line 2: the unlit lamps (together),
 the title down to 30 columns, the goal's condition, version, the title down to
-18, VM, the loop detail, the title, RAM, GPU, dir, host, CPU, and only then a lit
+18, VM, the loop detail, the update marker, the title, RAM, GPU, dir, host, CPU, and only then a lit
 lamp. Nothing wraps, and the budget numbers and lit lamps are the last to go. `--width N` (or
 `STATUSLINE_WIDTH`) overrides the detected width; `--width 0` never shortens.
 In a 120-column window the lines above become:

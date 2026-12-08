@@ -15,7 +15,7 @@
 // Reads Claude Code's JSON on stdin and prints a two-line colored status bar,
 // split by domain:
 //   line 1 (Claude budget): model · effort · think | context gauge | 5h | 7d pace | elapsed · cost
-//   line 2 (where / which):  CPU · GPU · RAM · VM · host | dir | goal · loop · rc | session title | version
+//   line 2 (where / which):  CPU · GPU · RAM · VM · host | dir | goal · loop · rc | session title | version [↑newer]
 //
 // Session title: the name `claude --resume` lists for this session — what /rename
 //   (or `claude -n <name>`) set, bold; else the title Claude Code generated.
@@ -85,7 +85,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // each further same-day revision (so a newer same-day build sorts after an
 // older one). Date-based means a glance tells you how old a build is without
 // looking anything up.
-const VERSION: &str = "26.12.09.2";
+const VERSION: &str = "26.12.09.3";
 
 // ---------------- ANSI palette ----------------
 const RESET: &str = "\x1b[0m";
@@ -524,6 +524,7 @@ const R_RESET_7D: u8 = 55;
 const R_TITLE: u8 = 58; // session title goes
 const R_RAM: u8 = 60;
 const R_GPU: u8 = 62; // sheds just after RAM; the CPU number outlasts both
+const R_UPDATE: u8 = 52; // "↑<newer version>" (the version tag itself goes at R_VERSION)
 const R_DIR: u8 = 65;
 const R_TOKENS: u8 = 70;
 const R_HOST: u8 = 75;
@@ -2035,6 +2036,241 @@ mod gpu {
     }
 }
 
+// ---------------- update check ----------------
+// The version tag at the far right gains "↑26.12.12" (blue; "^26.12.12" in ASCII)
+// once the repo's main branch carries a newer VERSION than this build. Asked at most
+// every 6 hours per machine, and never by the refresh itself: when the last answer is
+// older than that, the refresh starts `<this binary> --update-check` in the
+// background — no waiting, no inherited pipes — and goes on with what it had. That
+// child runs curl once for the first 16 KB of statusline.rs on
+// raw.githubusercontent.com and records the VERSION it finds in
+// ~/.claude/.statusline-update.json. Offline, no curl, a proxy in the way: no
+// marker and no error. STATUSLINE_UPDATE_CHECK=off turns it off (no request, no
+// marker); STATUSLINE_UPDATE_URL (http/https only) points it at a fork's copy of
+// statusline.rs. It only tells; updating stays the installer one-liner.
+mod update {
+    use super::{fg, home, parse, Item, Json, C_DIM, RESET, R_UPDATE, R_VERSION, VERSION};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const URL: &str =
+        "https://raw.githubusercontent.com/kinggunil/claude-code-addons/main/statusline.rs";
+    const EVERY: f64 = 6.0 * 3600.0;
+
+    fn state_file() -> PathBuf {
+        home().join(".claude").join(".statusline-update.json")
+    }
+
+    /// STATUSLINE_UPDATE_URL when it is an http(s) URL — never something curl would
+    /// read as an option — else the upstream file.
+    fn url() -> String {
+        std::env::var("STATUSLINE_UPDATE_URL")
+            .ok()
+            .map(|u| u.trim().to_string())
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .unwrap_or_else(|| URL.to_string())
+    }
+
+    fn now() -> f64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    pub fn enabled() -> bool {
+        !matches!(
+            std::env::var("STATUSLINE_UPDATE_CHECK").ok().as_deref().map(str::trim),
+            Some("0") | Some("off") | Some("false") | Some("no") | Some("none")
+        )
+    }
+
+    /// The newer version to announce, if any. Starts a background check when the last
+    /// one is 6 hours old or there never was one.
+    pub fn newer() -> Option<String> {
+        if !enabled() {
+            return None;
+        }
+        newer_at(&state_file(), now(), VERSION, spawn_check)
+    }
+
+    /// The state file holds `t` (the last check started) and `latest` (the repo's
+    /// VERSION as last seen). `spawn` runs when a check is due; the new `t` is written
+    /// first, so sessions refreshing at the same moment don't all start one.
+    pub fn newer_at(path: &Path, now: f64, current: &str, spawn: impl FnOnce()) -> Option<String> {
+        let st = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| parse(t.trim()).ok());
+        let t = st.as_ref().and_then(|s| s.get("t")).and_then(Json::as_f64);
+        let latest = st
+            .as_ref()
+            .and_then(|s| s.get("latest"))
+            .and_then(Json::as_str)
+            .filter(|v| key_of(v).is_some())
+            .map(String::from);
+        // never checked, 6 h ago, or a time from the future (the clock moved back)
+        let due = t.map_or(true, |t| now < t || now - t >= EVERY);
+        if due {
+            write_state(path, now, latest.as_deref());
+            spawn();
+        }
+        latest.filter(|l| is_newer(l, current))
+    }
+
+    fn write_state(path: &Path, t: f64, latest: Option<&str>) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let body = match latest {
+            Some(v) => format!("{{\"t\": {:.6}, \"latest\": \"{}\"}}", t, v),
+            None => format!("{{\"t\": {:.6}, \"latest\": null}}", t),
+        };
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// `const VERSION: &str = "…";` in a piece of statusline.rs → the version.
+    pub fn version_in(text: &str) -> Option<String> {
+        let key = "const VERSION: &str = \"";
+        let rest = &text[text.find(key)? + key.len()..];
+        let v = &rest[..rest.find('"')?];
+        key_of(v).map(|_| v.to_string())
+    }
+
+    /// "26.12.09.2" → [26, 12, 9, 2]: digits and dots only, compared part by part
+    /// (a day's first build, "26.12.09", sorts before its ".2").
+    fn key_of(v: &str) -> Option<Vec<u32>> {
+        if v.is_empty() || v.len() > 24 || !v.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return None;
+        }
+        v.split('.').map(|p| p.parse::<u32>().ok()).collect()
+    }
+
+    pub fn is_newer(latest: &str, current: &str) -> bool {
+        match (key_of(latest), key_of(current)) {
+            (Some(a), Some(b)) => a > b,
+            _ => false,
+        }
+    }
+
+    /// The version tag, plus "↑<latest>" when there is a newer one. On a narrow line
+    /// the tag goes first (R_VERSION) and the marker much later (R_UPDATE).
+    pub fn version_item(latest: Option<&str>, ascii: bool) -> Item {
+        let tag = format!("{}v{}{}", C_DIM, VERSION, RESET);
+        match latest {
+            None => Item::optional(tag, R_VERSION),
+            Some(v) => {
+                let mark = format!("{}{}{}{}", fg(75), if ascii { "^" } else { "↑" }, v, RESET);
+                Item::steps(
+                    vec![format!("{} {}", tag, mark), mark, String::new()],
+                    vec![R_VERSION, R_UPDATE],
+                )
+            }
+        }
+    }
+
+    fn spawn_check() {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let mut cmd = Command::new(exe);
+        cmd.arg("--update-check")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        detach(&mut cmd);
+        keep_std_handles_to_ourselves();
+        let _ = cmd.spawn();
+    }
+
+    /// Windows hands every inheritable handle to a child, whatever its own stdio is
+    /// set to — our stdout pipe included, and Claude Code reads that pipe until it
+    /// closes: the refresh would wait out the whole check. So mark our three standard
+    /// handles non-inheritable first. (Unix replaces the child's 0/1/2 and closes the
+    /// rest on exec: nothing to do.)
+    #[cfg(windows)]
+    fn keep_std_handles_to_ourselves() {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(which: u32) -> *mut c_void;
+            fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+        }
+        const HANDLE_FLAG_INHERIT: u32 = 1;
+        // STD_INPUT_HANDLE / STD_OUTPUT_HANDLE / STD_ERROR_HANDLE = (DWORD)-10 / -11 / -12
+        for which in [-10i32, -11, -12] {
+            unsafe {
+                let h = GetStdHandle(which as u32);
+                if !h.is_null() && h as isize != -1 {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn keep_std_handles_to_ourselves() {}
+
+    /// `--update-check`: the background half. Writes only on success, so a failed
+    /// attempt keeps the last answer until the next round.
+    pub fn run_check() {
+        if !enabled() {
+            return;
+        }
+        let mut cmd = Command::new(curl());
+        cmd.args(["-fsSL", "--max-time", "20", "-r", "0-16383"])
+            .arg(url())
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        detach(&mut cmd);
+        let found = cmd
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| version_in(&String::from_utf8_lossy(&o.stdout)));
+        if let Some(v) = found {
+            write_state(&state_file(), now(), Some(&v));
+        }
+    }
+
+    /// Windows: System32's curl.exe (Windows 10 1803+) rather than whatever a search
+    /// finds first; elsewhere the one on PATH.
+    fn curl() -> PathBuf {
+        #[cfg(windows)]
+        {
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                let p = PathBuf::from(root).join("System32").join("curl.exe");
+                if p.exists() {
+                    return p;
+                }
+            }
+        }
+        PathBuf::from("curl")
+    }
+
+    #[cfg(windows)]
+    fn detach(cmd: &mut Command) {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: no console flash, and not hit
+        // by a Ctrl+C aimed at the status line
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200);
+    }
+
+    #[cfg(unix)]
+    fn detach(cmd: &mut Command) {
+        use std::os::unix::process::CommandExt;
+        // its own process group: outlives a kill of the status line's group
+        cmd.process_group(0);
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn detach(_cmd: &mut Command) {}
+}
+
 /// Delta busy% between two (busy, total) tick snapshots, or None if the
 /// tick counter hasn't advanced yet (see `cpu_percent` for why that happens).
 fn delta_pct(p: (u64, u64), c: (u64, u64)) -> Option<f64> {
@@ -3284,6 +3520,10 @@ fn session_sectors(
 // ---------------- main ----------------
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--update-check") {
+        update::run_check(); // the background half of the update check (mod update)
+        return;
+    }
     let ancestors = ancestor_comms();
     let host = hostname();
     let g = resolve_glyphs(
@@ -3571,11 +3811,10 @@ fn main() {
         &g,
     ));
 
-    // version: build tag for cross-machine update checks (dim, far right)
-    local.push(Sector::one(Item::optional(
-        format!("{}v{}{}", C_DIM, VERSION, RESET),
-        R_VERSION,
-    )));
+    // version: build tag for cross-machine update checks (dim, far right), followed
+    // by "↑<newer>" once the repo has moved on (see mod update)
+    let newer = update::newer();
+    local.push(Sector::one(update::version_item(newer.as_deref(), g.ascii)));
 
     let claude_line = fit_line(claude, width, &sep);
     let local_line = fit_line(local, width, &sep);
@@ -3901,6 +4140,83 @@ mod tests {
         assert_eq!(gpu::parse_ioreg(&two), Some(92.0));
         assert_eq!(gpu::parse_ioreg("no accelerator here"), None);
         assert_eq!(gpu::parse_ioreg(r#""Device Utilization %"=abc"#), None);
+    }
+
+    #[test]
+    fn update_version_is_read_from_the_source_header() {
+        let head = "// ...\nconst VERSION: &str = \"26.12.12\";\n\n// more";
+        assert_eq!(update::version_in(head), Some("26.12.12".to_string()));
+        assert_eq!(update::version_in("const VERSION: &str = \"26.12.12.3\";"), Some("26.12.12.3".to_string()));
+        // cut off mid-line, junk, signs, empty parts: nothing
+        assert_eq!(update::version_in("const VERSION: &str = \"26.12"), None);
+        assert_eq!(update::version_in("const VERSION: &str = \"<html>\";"), None);
+        assert_eq!(update::version_in("const VERSION: &str = \"+26.1\";"), None);
+        assert_eq!(update::version_in("const VERSION: &str = \"26..1\";"), None);
+        assert_eq!(update::version_in("404: Not Found"), None);
+        // this file's own header parses to its own version
+        assert_eq!(update::version_in(include_str!("statusline.rs")), Some(VERSION.to_string()));
+    }
+
+    #[test]
+    fn update_versions_compare_part_by_part() {
+        assert!(update::is_newer("26.12.10", "26.12.09.2"));
+        assert!(update::is_newer("26.12.09.2", "26.12.09")); // a day's .2 after its first
+        assert!(update::is_newer("26.12.09.10", "26.12.09.9")); // numbers, not text
+        assert!(update::is_newer("27.01.01", "26.12.31.4"));
+        assert!(!update::is_newer("26.12.09", "26.12.09"));
+        assert!(!update::is_newer("26.12.08", "26.12.09"));
+        assert!(!update::is_newer("garbage", "26.12.09"));
+    }
+
+    #[test]
+    fn update_check_runs_at_most_every_six_hours() {
+        use std::cell::Cell;
+        let dir = std::env::temp_dir().join(format!("sl-upd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("update.json");
+        let spawned = Cell::new(0);
+        let ask = |now: f64, current: &str| {
+            update::newer_at(&file, now, current, || spawned.set(spawned.get() + 1))
+        };
+        let t0 = 1_800_000_000.0;
+        // never checked: a check starts, nothing to announce yet
+        assert_eq!(ask(t0, "26.12.09"), None);
+        assert_eq!(spawned.get(), 1);
+        // the background check found a newer version
+        fs::write(&file, format!("{{\"t\": {}, \"latest\": \"26.12.12\"}}", t0 + 5.0)).unwrap();
+        assert_eq!(ask(t0 + 10.0, "26.12.09"), Some("26.12.12".to_string()));
+        assert_eq!(spawned.get(), 1, "fresh answer: no new check");
+        // installed it: nothing to announce, still no new check
+        assert_eq!(ask(t0 + 20.0, "26.12.12"), None);
+        // six hours on: a new check, the last answer still shown meanwhile
+        assert_eq!(ask(t0 + 5.0 + 6.0 * 3600.0, "26.12.09"), Some("26.12.12".to_string()));
+        assert_eq!(spawned.get(), 2);
+        // the claim was written first, so a second session a second later doesn't start one
+        assert_eq!(ask(t0 + 6.0 + 6.0 * 3600.0, "26.12.09"), Some("26.12.12".to_string()));
+        assert_eq!(spawned.get(), 2);
+        // a timestamp from the future (clock moved back) counts as due
+        fs::write(&file, r#"{"t": 99999999999.0, "latest": "26.12.12"}"#).unwrap();
+        ask(t0, "26.12.09");
+        assert_eq!(spawned.get(), 3);
+        // a damaged file: due, and a junk "latest" is never shown
+        fs::write(&file, r#"{"t": 1.0, "latest": "rm -rf"}"#).unwrap();
+        assert_eq!(ask(t0, "26.12.09"), None);
+        assert_eq!(spawned.get(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_marker_follows_the_version_tag_and_outlasts_it() {
+        let it = update::version_item(None, false);
+        assert_eq!(visible(&it.cands[0]), format!("v{}", VERSION));
+        let it = update::version_item(Some("99.1.1"), false);
+        assert_eq!(visible(&it.cands[0]), format!("v{} ↑99.1.1", VERSION));
+        assert_eq!(visible(&it.cands[1]), "↑99.1.1");
+        assert_eq!(it.ranks, vec![R_VERSION, R_UPDATE]);
+        assert!(R_UPDATE > R_VERSION);
+        let it = update::version_item(Some("99.1.1"), true);
+        assert_eq!(visible(&it.cands[0]), format!("v{} ^99.1.1", VERSION));
+        assert!(it.cands[0].is_ascii());
     }
 
     #[test]
