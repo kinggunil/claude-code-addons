@@ -15,7 +15,7 @@
 // Reads Claude Code's JSON on stdin and prints a two-line colored status bar,
 // split by domain:
 //   line 1 (Claude budget): model · effort · think | context gauge | 5h | 7d pace | elapsed · cost
-//   line 2 (where / which):  CPU · RAM · VM · host | dir | goal · loop · rc | session title | version
+//   line 2 (where / which):  CPU · GPU · RAM · VM · host | dir | goal · loop · rc | session title | version
 //
 // Session title: the name `claude --resume` lists for this session — what /rename
 //   (or `claude -n <name>`) set, bold; else the title Claude Code generated.
@@ -32,8 +32,10 @@
 //   bytes appended since the last refresh — with the position cached next to the
 //   CPU counters.
 //
-// Zero subprocess spawns: macOS stats via mach host_statistics/host_statistics64
-//   + sysctlbyname FFI, Linux via /proc, Windows via kernel32.
+// Zero subprocess spawns (macOS GPU excepted: one `ioreg`): macOS stats via mach
+//   host_statistics/host_statistics64 + sysctlbyname FFI, Linux via /proc, Windows via
+//   kernel32. GPU: NVML (Windows/Linux NVIDIA), amdgpu sysfs (Linux AMD), PDH GPU
+//   Engine counters (Windows, any vendor) — see mod gpu.
 //   Whole run is ~2-3 ms, so refreshInterval=1 is free.
 // Single static binary, no interpreter startup, ~1-2 MB RSS.
 // Compile-time type checks + built-in unit tests (see mod tests at the bottom).
@@ -83,7 +85,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // each further same-day revision (so a newer same-day build sorts after an
 // older one). Date-based means a glance tells you how old a build is without
 // looking anything up.
-const VERSION: &str = "26.12.07.7";
+const VERSION: &str = "26.12.09";
 
 // ---------------- ANSI palette ----------------
 const RESET: &str = "\x1b[0m";
@@ -521,6 +523,7 @@ const R_GAUGE: u8 = 50;
 const R_RESET_7D: u8 = 55;
 const R_TITLE: u8 = 58; // session title goes
 const R_RAM: u8 = 60;
+const R_GPU: u8 = 62; // sheds just after RAM; the CPU number outlasts both
 const R_DIR: u8 = 65;
 const R_TOKENS: u8 = 70;
 const R_HOST: u8 = 75;
@@ -1377,6 +1380,523 @@ mod plat {
     }
     pub fn mem() -> (Option<f64>, Option<f64>) {
         (None, None)
+    }
+}
+
+// ---------------- GPU utilisation ----------------
+// "GPU nn%": how busy the busiest GPU is, read the way each platform exposes it —
+// no root, no vendor tool, nothing to install:
+//   Windows  NVIDIA        nvml.dll (shipped with the driver): exact, about 1 ms
+//            AMD / Intel / any   the "GPU Engine" performance counters Task Manager
+//                          draws its GPU graph from (PDH): the busiest engine
+//   Linux    AMD           /sys/class/drm/card*/device/gpu_busy_percent (amdgpu)
+//            NVIDIA        libnvidia-ml.so.1 (shipped with the driver) via dlopen
+//   macOS    ioreg IOAccelerator "Device Utilization %"  (the one subprocess, every 3 s)
+// Nothing readable (no GPU, VM, container, driver missing) → None, and the segment
+// is simply not drawn (a server / EC2 box without a GPU just skips a few failed
+// lookups; Intel integrated graphics on Linux has no counter to read). STATUSLINE_GPU=off
+// hides it; STATUSLINE_GPU=pdh forces the Windows counter path, which never touches the
+// driver (the way to keep a laptop's sleeping NVIDIA dGPU asleep). That path is slow —
+// ~0.2 s just to list the counter instances plus a 0.1 s sample — so it runs at most
+// every 5 s per session and the answer is reused in between (macOS's ioreg and Linux's
+// NVML, 3 s). On Linux a runtime-suspended NVIDIA GPU is not read, so polling never
+// wakes it: it shows 0%, or nothing if an Intel iGPU we cannot measure sits beside it.
+mod gpu {
+    use super::clip;
+
+    #[allow(dead_code)]
+    pub fn max_of(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, None) => x,
+            (None, y) => y,
+        }
+    }
+
+    pub fn percent(sid: &str) -> Option<f64> {
+        match std::env::var("STATUSLINE_GPU").ok().as_deref().map(str::trim) {
+            Some("0") | Some("off") | Some("none") | Some("false") => return None,
+            #[cfg(target_os = "windows")]
+            Some("pdh") => return cached(sid, 5.0, 10.0, pdh::busiest).map(clip),
+            _ => {}
+        }
+        read(sid).map(clip)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn read(sid: &str) -> Option<f64> {
+        nvml::max_util().or_else(|| cached(sid, 5.0, 10.0, pdh::busiest))
+    }
+
+    /// `f()` at most every `ttl` seconds per session — a failed read (`None`: no GPU
+    /// counters at all) is remembered for `ttl_none` — with the last answer kept in
+    /// this session's state file. For the readers that cost far more than a refresh
+    /// can spare: PDH (~0.3 s), macOS's `ioreg` (a subprocess), and NVML on Linux (each
+    /// init/shutdown pair can make a driver without persistence mode re-initialise the GPU).
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn cached(sid: &str, ttl: f64, ttl_none: f64, f: impl FnOnce() -> Option<f64>) -> Option<f64> {
+        cached_at(&super::state_path(sid, "gpu.json"), ttl, ttl_none, f)
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
+    pub fn cached_at(
+        path: &std::path::Path,
+        ttl: f64,
+        ttl_none: f64,
+        f: impl FnOnce() -> Option<f64>,
+    ) -> Option<f64> {
+        use super::Json;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let stored = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| super::parse(t.trim()).ok());
+        if let Some(st) = &stored {
+            let t = st.get("t").and_then(Json::as_f64).unwrap_or(0.0);
+            let v = st.get("v").and_then(Json::as_f64);
+            let limit = if v.is_some() { ttl } else { ttl_none };
+            if now >= t && now - t < limit {
+                return v;
+            }
+        }
+        let v = f();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let body = match v {
+            Some(x) => format!("{{\"t\": {:.6}, \"v\": {:.2}}}", now, x),
+            None => format!("{{\"t\": {:.6}, \"v\": null}}", now),
+        };
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        v
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read(sid: &str) -> Option<f64> {
+        let pci = linux::pci_scan();
+        let nvidia = if pci.nvidia && !pci.nvidia_awake {
+            // asleep: don't wake it. 0% is only honest when it is the machine's one
+            // GPU — beside an Intel iGPU we cannot read, say nothing instead.
+            if pci.unmeasured {
+                None
+            } else {
+                Some(0.0)
+            }
+        } else {
+            cached(sid, 3.0, 30.0, nvml::max_util)
+        };
+        max_of(linux::amd_busy(), nvidia)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read(sid: &str) -> Option<f64> {
+        cached(sid, 3.0, 30.0, ioreg)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ioreg() -> Option<f64> {
+        use std::process::{Command, Stdio};
+        let out = Command::new("/usr/sbin/ioreg")
+            .args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        parse_ioreg(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    fn read(_sid: &str) -> Option<f64> {
+        None
+    }
+
+    /// macOS: every `"Device Utilization %"=NN` in `ioreg -c IOAccelerator` output
+    /// (one per GPU) → the largest.
+    #[allow(dead_code)]
+    pub fn parse_ioreg(text: &str) -> Option<f64> {
+        let key = "\"Device Utilization %\"";
+        let mut best: Option<f64> = None;
+        let mut rest = text;
+        while let Some(i) = rest.find(key) {
+            rest = &rest[i + key.len()..];
+            let after = match rest.trim_start().strip_prefix('=') {
+                Some(a) => a.trim_start(),
+                None => continue,
+            };
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<f64>() {
+                best = max_of(best, Some(v));
+            }
+        }
+        best.map(clip)
+    }
+
+    /// Windows "GPU Engine" counter instances → the busiest engine's %. A name looks
+    /// like `pid_4396_luid_0x00000000_0x00013dcd_phys_0_eng_0_engtype_3D`: one per
+    /// (process, engine). The processes sharing an engine are summed, then the busiest
+    /// engine (3D, Compute, Copy, VideoDecode …) of any adapter wins — the figure Task
+    /// Manager shows as the GPU's headline percentage.
+    #[allow(dead_code)]
+    pub fn busiest_engine(items: &[(String, f64)]) -> Option<f64> {
+        let mut sums: Vec<(String, f64)> = Vec::new();
+        for (name, v) in items {
+            if !v.is_finite() {
+                continue;
+            }
+            let n = name.to_ascii_lowercase();
+            let key = match n.find("luid_") {
+                Some(i) => n[i..].to_string(),
+                None => continue,
+            };
+            match sums.iter_mut().find(|(k, _)| *k == key) {
+                Some(e) => e.1 += *v,
+                None => sums.push((key, *v)),
+            }
+        }
+        sums.iter().fold(None, |m, e| max_of(m, Some(e.1))).map(clip)
+    }
+
+    // ---- NVIDIA: NVML, loaded at run time (a machine without the driver just gets None) ----
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    mod nvml {
+        use std::ffi::c_void;
+
+        #[cfg(target_os = "windows")]
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+            fn FreeLibrary(module: *mut c_void) -> i32;
+        }
+
+        #[cfg(target_os = "linux")]
+        #[link(name = "dl")]
+        extern "C" {
+            fn dlopen(name: *const u8, flags: i32) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, name: *const u8) -> *mut c_void;
+            fn dlclose(handle: *mut c_void) -> i32;
+        }
+
+        #[cfg(target_os = "windows")]
+        unsafe fn open() -> *mut c_void {
+            // System32 only (0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32): never a stray
+            // nvml.dll next to the exe or in the current directory.
+            let name: Vec<u16> = "nvml.dll\0".encode_utf16().collect();
+            let h = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), 0x800);
+            if !h.is_null() {
+                return h;
+            }
+            // drivers older than the DCH model keep it in the NVSMI folder (absolute
+            // path, so nothing is searched for)
+            let old: Vec<u16> = "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll\0"
+                .encode_utf16()
+                .collect();
+            LoadLibraryExW(old.as_ptr(), std::ptr::null_mut(), 0x900) // SYSTEM32 | DLL_LOAD_DIR
+        }
+        #[cfg(target_os = "windows")]
+        unsafe fn sym(lib: *mut c_void, name: &[u8]) -> *mut c_void {
+            GetProcAddress(lib, name.as_ptr())
+        }
+        #[cfg(target_os = "windows")]
+        unsafe fn close(lib: *mut c_void) {
+            FreeLibrary(lib);
+        }
+
+        #[cfg(target_os = "linux")]
+        unsafe fn open() -> *mut c_void {
+            // RTLD_NOW; the second path is where WSL2 keeps the Windows driver's copy
+            for p in [
+                &b"libnvidia-ml.so.1\0"[..],
+                &b"/usr/lib/wsl/lib/libnvidia-ml.so.1\0"[..],
+            ] {
+                let h = dlopen(p.as_ptr(), 2);
+                if !h.is_null() {
+                    return h;
+                }
+            }
+            std::ptr::null_mut()
+        }
+        #[cfg(target_os = "linux")]
+        unsafe fn sym(lib: *mut c_void, name: &[u8]) -> *mut c_void {
+            dlsym(lib, name.as_ptr())
+        }
+        #[cfg(target_os = "linux")]
+        unsafe fn close(lib: *mut c_void) {
+            dlclose(lib);
+        }
+
+        #[repr(C)]
+        struct Util {
+            gpu: u32,
+            memory: u32,
+        }
+
+        /// The busiest NVIDIA GPU's utilisation (over NVML's last sample window,
+        /// 1/6 s – 1 s), or None without a driver / device.
+        pub fn max_util() -> Option<f64> {
+            unsafe {
+                let lib = open();
+                if lib.is_null() {
+                    return None;
+                }
+                let r = query(lib);
+                close(lib);
+                r
+            }
+        }
+
+        unsafe fn query(lib: *mut c_void) -> Option<f64> {
+            // NVML_API_CALL is __stdcall on Windows ("system" = cdecl everywhere else)
+            type Init = unsafe extern "system" fn() -> i32;
+            type Count = unsafe extern "system" fn(*mut u32) -> i32;
+            type Handle = unsafe extern "system" fn(u32, *mut *mut c_void) -> i32;
+            type Rates = unsafe extern "system" fn(*mut c_void, *mut Util) -> i32;
+            type Shutdown = unsafe extern "system" fn() -> i32;
+            let (init, count, handle, rates, shutdown) = (
+                sym(lib, b"nvmlInit_v2\0"),
+                sym(lib, b"nvmlDeviceGetCount_v2\0"),
+                sym(lib, b"nvmlDeviceGetHandleByIndex_v2\0"),
+                sym(lib, b"nvmlDeviceGetUtilizationRates\0"),
+                sym(lib, b"nvmlShutdown\0"),
+            );
+            if init.is_null() || count.is_null() || handle.is_null() || rates.is_null() {
+                return None;
+            }
+            let init: Init = std::mem::transmute(init);
+            let count: Count = std::mem::transmute(count);
+            let handle: Handle = std::mem::transmute(handle);
+            let rates: Rates = std::mem::transmute(rates);
+            if init() != 0 {
+                return None;
+            }
+            let mut best: Option<f64> = None;
+            let mut n = 0u32;
+            if count(&mut n) == 0 {
+                for i in 0..n.min(16) {
+                    let mut h: *mut c_void = std::ptr::null_mut();
+                    if handle(i, &mut h) != 0 {
+                        continue;
+                    }
+                    let mut u = Util { gpu: 0, memory: 0 };
+                    if rates(h, &mut u) == 0 {
+                        best = super::max_of(best, Some(u.gpu as f64));
+                    }
+                }
+            }
+            if !shutdown.is_null() {
+                let shutdown: Shutdown = std::mem::transmute(shutdown);
+                shutdown();
+            }
+            best
+        }
+    }
+
+    // ---- Windows, any vendor: PDH "GPU Engine" counters (Windows 10 1709+ / WDDM 2.0+) ----
+    #[cfg(target_os = "windows")]
+    mod pdh {
+        use std::time::Duration;
+
+        /// PDH_FMT_COUNTERVALUE: a DWORD status, then the (8-aligned) value union
+        #[repr(C)]
+        struct FmtValue {
+            status: u32,
+            value: f64,
+        }
+
+        /// PDH_FMT_COUNTERVALUE_ITEM_W — 24 bytes on x64, and also on x86, where the
+        /// 8-aligned FmtValue starts at offset 8 (a flat name/status/value struct
+        /// would be 16 bytes there and misread every item after the first)
+        #[repr(C)]
+        struct Item {
+            name: *const u16,
+            fmt: FmtValue,
+        }
+
+        #[link(name = "pdh")]
+        extern "system" {
+            fn PdhOpenQueryW(source: *const u16, user: usize, query: *mut isize) -> i32;
+            fn PdhAddEnglishCounterW(
+                query: isize,
+                path: *const u16,
+                user: usize,
+                counter: *mut isize,
+            ) -> i32;
+            fn PdhCollectQueryData(query: isize) -> i32;
+            fn PdhGetFormattedCounterArrayW(
+                counter: isize,
+                format: u32,
+                size: *mut u32,
+                count: *mut u32,
+                buffer: *mut Item,
+            ) -> i32;
+            fn PdhCloseQuery(query: isize) -> i32;
+        }
+
+        /// A rate counter needs two samples, so this waits 100 ms between them.
+        pub fn busiest() -> Option<f64> {
+            unsafe {
+                let mut q: isize = 0;
+                if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 {
+                    return None;
+                }
+                let r = sample(q);
+                PdhCloseQuery(q);
+                r
+            }
+        }
+
+        unsafe fn sample(q: isize) -> Option<f64> {
+            let path: Vec<u16> = "\\GPU Engine(*)\\Utilization Percentage\0"
+                .encode_utf16()
+                .collect();
+            let mut c: isize = 0;
+            if PdhAddEnglishCounterW(q, path.as_ptr(), 0, &mut c) != 0 {
+                return None;
+            }
+            if PdhCollectQueryData(q) != 0 {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            if PdhCollectQueryData(q) != 0 {
+                return None;
+            }
+            const PDH_FMT_DOUBLE: u32 = 0x200;
+            const PDH_MORE_DATA: u32 = 0x8000_07D2;
+            // The first call (no buffer) only reports the size needed. The instance
+            // list can grow before the second one — a process starting mid-sample —
+            // which answers PDH_MORE_DATA again, so ask a few times.
+            let (mut size, mut count) = (0u32, 0u32);
+            // u64 elements keep the buffer 8-byte aligned for the Item array
+            let mut buf: Vec<u64> = Vec::new();
+            let mut got = false;
+            for _ in 0..4 {
+                let ptr = if buf.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buf.as_mut_ptr() as *mut Item
+                };
+                let r = PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, ptr);
+                if r == 0 {
+                    got = true;
+                    break;
+                }
+                if r as u32 != PDH_MORE_DATA || size == 0 {
+                    return None;
+                }
+                buf = vec![0u64; size as usize / 8 + 1];
+            }
+            if !got {
+                return None;
+            }
+            let items = std::slice::from_raw_parts(buf.as_ptr() as *const Item, count as usize);
+            let mut v: Vec<(String, f64)> = Vec::new();
+            for it in items {
+                // PDH_CSTATUS_VALID_DATA (0) / PDH_CSTATUS_NEW_DATA (1)
+                if it.fmt.status > 1 || it.name.is_null() {
+                    continue;
+                }
+                let mut len = 0usize;
+                while *it.name.add(len) != 0 {
+                    len += 1;
+                }
+                let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.name, len));
+                v.push((name, it.fmt.value));
+            }
+            super::busiest_engine(&v)
+        }
+    }
+
+    // ---- Linux: amdgpu's sysfs counter, and "is this GPU asleep?" ----
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::max_of;
+        use std::fs;
+        use std::path::Path;
+
+        fn read_trim(p: &Path) -> Option<String> {
+            fs::read_to_string(p).ok().map(|s| s.trim().to_string())
+        }
+
+        /// Runtime-suspended PCI device. Reading its counters would wake it (a hybrid
+        /// laptop's dGPU idles at 0 W and a 1 Hz poll would keep it up), and a sleeping
+        /// GPU is 0% busy anyway. A device without the file counts as awake.
+        fn asleep(dev: &Path) -> bool {
+            matches!(
+                read_trim(&dev.join("power/runtime_status")).as_deref(),
+                Some("suspended") | Some("suspending")
+            )
+        }
+
+        /// amdgpu exposes the busy percentage as a plain file; Intel's i915/xe has no
+        /// such file and is left out (no GPU meter rather than a wrong one).
+        pub fn amd_busy() -> Option<f64> {
+            let mut best: Option<f64> = None;
+            for e in fs::read_dir("/sys/class/drm").ok()?.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                // "card0", not the "card0-DP-1" connector entries
+                if !name.starts_with("card") || name.contains('-') {
+                    continue;
+                }
+                let dev = e.path().join("device");
+                let file = dev.join("gpu_busy_percent");
+                if !file.exists() {
+                    continue;
+                }
+                let v = if asleep(&dev) {
+                    Some(0.0)
+                } else {
+                    read_trim(&file).and_then(|s| s.parse::<f64>().ok())
+                };
+                best = max_of(best, v);
+            }
+            best
+        }
+
+        pub struct Pci {
+            /// an NVIDIA display device is on the bus
+            pub nvidia: bool,
+            /// at least one of them is not runtime-suspended
+            pub nvidia_awake: bool,
+            /// a display adapter this module cannot read (Intel, a virtual VGA …)
+            pub unmeasured: bool,
+        }
+
+        /// The PCI display devices (class 0x03xx): which are NVIDIA, are they asleep —
+        /// NVML would wake them — and is there anything else we cannot measure.
+        pub fn pci_scan() -> Pci {
+            let mut p = Pci {
+                nvidia: false,
+                nvidia_awake: false,
+                unmeasured: false,
+            };
+            let rd = match fs::read_dir("/sys/bus/pci/devices") {
+                Ok(r) => r,
+                Err(_) => return p,
+            };
+            for e in rd.flatten() {
+                let d = e.path();
+                if !read_trim(&d.join("class")).map_or(false, |c| c.starts_with("0x03")) {
+                    continue;
+                }
+                match read_trim(&d.join("vendor")).as_deref() {
+                    Some("0x10de") => {
+                        p.nvidia = true;
+                        if !asleep(&d) {
+                            p.nvidia_awake = true;
+                        }
+                    }
+                    Some("0x1002") => {} // AMD: amd_busy() reads it
+                    _ => p.unmeasured = true,
+                }
+            }
+            p
+        }
     }
 }
 
@@ -2771,7 +3291,7 @@ fn main() {
 
     // ---- Two lines, each fitted to the terminal width ----
     //   Claude budget:  mode · context | 5h | 7d | elapsed · cost
-    //   where / which:  CPU · RAM · VM · host | dir | goal · loop · rc | title | version
+    //   where / which:  CPU · GPU · RAM · VM · host | dir | goal · loop · rc | title | version
     // Every piece carries a drop rank (R_*): on a narrow terminal the lowest go first.
     let mut claude: Vec<Sector> = Vec::new();
 
@@ -2868,15 +3388,21 @@ fn main() {
     }
     claude.push(spend);
 
-    // ---- where / which line: CPU · RAM · VM · host | dir | goal · loop · rc | title | version ----
+    // ---- where / which line: CPU · GPU · RAM · VM · host | dir | goal · loop · rc | title | version ----
     let mut local: Vec<Sector> = Vec::new();
 
-    // machine sector first, live meters leading: CPU · RAM · VM at the very left
+    // machine sector first, live meters leading: CPU · GPU · RAM · VM at the very left
     // edge (first-read anchor), then host (🏠 local / 🌐 SSH remote)
     let mut machine = Sector::new(&dot);
     let cpu = cpu_percent(sid);
+    let gpu = gpu::percent(sid);
     let (ram, vm) = plat::mem();
-    for (label, val, rank) in [("CPU", cpu, R_CPU), ("RAM", ram, R_RAM), ("VM", vm, R_VM)] {
+    for (label, val, rank) in [
+        ("CPU", cpu, R_CPU),
+        ("GPU", gpu, R_GPU),
+        ("RAM", ram, R_RAM),
+        ("VM", vm, R_VM),
+    ] {
         if let Some(v) = val {
             machine.push(Item::optional(
                 format!("{} {}{}%{}", label, color_for_pct(v), fmt_pct(v), RESET),
@@ -3131,6 +3657,91 @@ mod tests {
         // resets_at already elapsed (stale/clock skew) — no countdown, no panic
         let s = rate_limit_segment("5h", 90.0, Some(500.0), Some(1000.0), &Glyphs::UNICODE);
         assert!(!s.contains('⏳'));
+    }
+
+    #[test]
+    fn gpu_percent_is_a_percentage_or_absent() {
+        // no GPU / no driver (CI runners, containers) → None; otherwise 0..=100
+        let sid = format!("test-gpu-{}", std::process::id());
+        if let Some(v) = gpu::percent(&sid) {
+            assert!((0.0..=100.0).contains(&v), "{}", v);
+        }
+        // the PDH / ioreg / NVML cache may have written a state file: don't leave it
+        let _ = fs::remove_file(state_path(&sid, "gpu.json"));
+    }
+
+    #[test]
+    fn gpu_engines_sum_per_engine_and_take_the_busiest() {
+        let it = |n: &str, v: f64| (n.to_string(), v);
+        // two processes share engine 0 of the 3D queue → summed; video engine is separate
+        let v = vec![
+            it("pid_4396_luid_0x00000000_0x00013dcd_phys_0_eng_0_engtype_3D", 61.5),
+            it("pid_26468_luid_0x00000000_0x00013dcd_phys_0_eng_0_engtype_3D", 8.5),
+            it("pid_26468_luid_0x00000000_0x00013dcd_phys_0_eng_1_engtype_VideoDecode", 40.0),
+            it("pid_7_luid_0x00000000_0x0000aaaa_phys_0_eng_0_engtype_3D", 12.0), // other adapter
+        ];
+        assert_eq!(gpu::busiest_engine(&v), Some(70.0));
+        // more than 100 in one engine (rounding across processes) is clipped
+        let v = vec![
+            it("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 70.0),
+            it("pid_2_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 45.0),
+        ];
+        assert_eq!(gpu::busiest_engine(&v), Some(100.0));
+        // idle GPU: instances exist, all zero → 0%, not "unknown"
+        assert_eq!(
+            gpu::busiest_engine(&[it("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 0.0)]),
+            Some(0.0)
+        );
+        // no instances / unparseable / NaN → unknown
+        assert_eq!(gpu::busiest_engine(&[]), None);
+        assert_eq!(gpu::busiest_engine(&[it("garbage", 50.0)]), None);
+        assert_eq!(gpu::busiest_engine(&[it("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", f64::NAN)]), None);
+    }
+
+    #[test]
+    fn gpu_cache_reuses_the_last_answer_until_it_expires() {
+        use std::cell::Cell;
+        let dir = std::env::temp_dir().join(format!("sl-gpu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("s.gpu.json"); // parent created on first write
+        let calls = Cell::new(0);
+        let run = |ttl: f64, ttl_none: f64, v: Option<f64>| {
+            gpu::cached_at(&file, ttl, ttl_none, || {
+                calls.set(calls.get() + 1);
+                v
+            })
+        };
+        assert_eq!(run(100.0, 100.0, Some(42.0)), Some(42.0));
+        assert_eq!(calls.get(), 1);
+        // fresh: the reader is not called again and the old value comes back
+        assert_eq!(run(100.0, 100.0, Some(7.0)), Some(42.0));
+        assert_eq!(calls.get(), 1);
+        // expired (ttl 0): read again
+        assert_eq!(run(0.0, 0.0, Some(7.0)), Some(7.0));
+        assert_eq!(calls.get(), 2);
+        // "nothing readable" is cached too, on its own (longer) clock
+        assert_eq!(run(0.0, 100.0, None), None);
+        assert_eq!(calls.get(), 3);
+        assert_eq!(run(0.0, 100.0, Some(9.0)), None);
+        assert_eq!(calls.get(), 3);
+        // a timestamp from the future (clock moved back) is not trusted
+        fs::write(&file, r#"{"t": 99999999999.0, "v": 55.0}"#).unwrap();
+        assert_eq!(run(100.0, 100.0, Some(1.0)), Some(1.0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_ioreg_output_is_parsed() {
+        let one = r#"    | |   "PerformanceStatistics" = {"Alloc system memory"=2037612544,"Device Utilization %"=37,"Renderer Utilization %"=35,"In use system memory"=0}"#;
+        assert_eq!(gpu::parse_ioreg(one), Some(37.0));
+        // two GPUs (iGPU + dGPU): the busier one; spaces around '=' tolerated
+        let two = format!(
+            "{}\n    \"PerformanceStatistics\" = {{\"Device Utilization %\" = 92,\"x\"=1}}",
+            one
+        );
+        assert_eq!(gpu::parse_ioreg(&two), Some(92.0));
+        assert_eq!(gpu::parse_ioreg("no accelerator here"), None);
+        assert_eq!(gpu::parse_ioreg(r#""Device Utilization %"=abc"#), None);
     }
 
     #[test]
@@ -4008,7 +4619,7 @@ mod tests {
         let sep = format!(" {}|{} ", C_SEP, RESET);
         let line = |goal: &str, loops: &LoopView, rc: bool, width: Option<usize>| {
             let mut machine = Sector::new(&dot);
-            for (label, rank) in [("CPU", R_CPU), ("RAM", R_RAM), ("VM", R_VM)] {
+            for (label, rank) in [("CPU", R_CPU), ("GPU", R_GPU), ("RAM", R_RAM), ("VM", R_VM)] {
                 machine.push(Item::optional(format!("{}  10%", label), rank));
             }
             machine.push(Item::optional(g.host("my-mac", false), R_HOST));

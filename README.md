@@ -5,7 +5,7 @@
 Two zero-dependency **Rust** tools for [Claude Code](https://claude.com/claude-code),
 installed together by one command:
 
-1. **Status line** — a two-line CPU/RAM/VM + cost + weekly-quota-pace bar.
+1. **Status line** — a two-line CPU/GPU/RAM/VM + cost + weekly-quota-pace bar.
 2. **claude-notify** — a cross-platform sound when a **long task finishes** or Claude
    **waits for your answer**. By default it speaks the word *"claude"*. Works over
    SSH too (plays on your local machine, not the remote box).
@@ -102,7 +102,7 @@ which session this is** below:
 
 ```
 Opus 4.8 (1M) · ⚡xhigh · think on | 🟢 █░░░░░░░░░ 126.5K/1M ( 12.7%) | 5h   9% ⏳3h 54m | 7d  23% used ·  5% over pace ( 8h24m) · ⏳5d 17h | 4h 31m · $2.74
-CPU  10% · RAM  56% · VM  62% · 🏠 my-mac | mydir | goal · loop · rc | 💬 fix the flaky parser test | v26.12.07
+CPU  10% · GPU  12% · RAM  56% · VM  62% · 🏠 my-mac | mydir | goal · loop · rc | 💬 fix the flaky parser test | v26.12.07
 ```
 
 With a `/goal` set, a `/loop` waiting for its next wakeup and Remote Control
@@ -111,7 +111,7 @@ block of color (bright aquamarine, dark teal, blue; the extra space on each side
 below is the block's padding):
 
 ```
-CPU  10% · RAM  56% · VM  62% · 🏠 my-mac | mydir |  GOAL  all tests pass and CI is green ·  LOOP  ⏳12m ·  RC  | 💬 fix the flaky parser test | v26.12.07
+CPU  10% · GPU  12% · RAM  56% · VM  62% · 🏠 my-mac | mydir |  GOAL  all tests pass and CI is green ·  LOOP  ⏳12m ·  RC  | 💬 fix the flaky parser test | v26.12.07
 ```
 
 On an SSH session the host segment turns orange and switches icon, so the whole
@@ -131,7 +131,7 @@ CPU  10% · RAM  56% · VM   0% · 🌐 ip-10-0-1-23 | mydir | goal · loop · r
   Without rate-limit data (API-key sessions) the week is assumed to reset
   Saturday 04:00 KST, the author's plan; set `STATUSLINE_WEEK_ANCHOR` to the
   Unix seconds of any reset instant of yours to change that.
-- **Line 2 — where / which session**: CPU/RAM/VM first (the only live-changing
+- **Line 2 — where / which session**: CPU/GPU/RAM/VM first (the only live-changing
   values, so they get the leftmost first-read spot), then the machine **host**
   (🏠 cyan = local, 🌐 orange = SSH remote — the hostname comes from wherever the
   status line runs, so under SSH it names the remote box) and the working dir;
@@ -142,10 +142,30 @@ CPU  10% · RAM  56% · VM   0% · 🌐 ip-10-0-1-23 | mydir | goal · loop · r
   so a narrow terminal cuts it from the end.
 
 All stats come from direct syscalls (macOS `mach`/`sysctl`, Linux `/proc`,
-Windows `kernel32`) — no subprocesses, ~2–5 ms per refresh. CPU counters are
-cached per session (`~/.claude/.statusline-cpu/<session>.json`), so several
-Claude Code sessions refreshing at once don't reset each other's measurement
-interval or slow each other down.
+Windows `kernel32`) — no subprocesses (the GPU on macOS excepted), ~2–5 ms per
+refresh. CPU counters are cached per session
+(`~/.claude/.statusline-cpu/<session>.json`), so several Claude Code sessions
+refreshing at once don't reset each other's measurement interval or slow each
+other down.
+
+**GPU** — `GPU nn%` is how busy the busiest GPU is, read where each platform
+exposes it, with nothing to install:
+
+| Where | Source |
+|---|---|
+| Windows, NVIDIA | `nvml.dll` (ships with the driver) |
+| Windows, AMD / Intel / any | the "GPU Engine" performance counters behind Task Manager's GPU graph (PDH) — the busiest engine; ~0.3 s to read, so it is refreshed every 5 s |
+| Linux, AMD | `/sys/class/drm/card*/device/gpu_busy_percent` (amdgpu) |
+| Linux, NVIDIA | `libnvidia-ml.so.1` (ships with the driver), loaded at run time; also finds WSL2's copy; refreshed every 3 s |
+| macOS | `ioreg` `IOAccelerator` "Device Utilization %" — the one subprocess, refreshed every 3 s |
+
+Where nothing is readable (a server or EC2 box without a GPU, a container, no
+driver, Intel integrated graphics on Linux) the segment is simply not drawn.
+A runtime-suspended NVIDIA GPU on Linux (a laptop's dGPU) is not touched, so
+polling never wakes it: it reads 0%, or the segment is left out when an Intel
+iGPU — which has no counter to read — sits beside it. `STATUSLINE_GPU=off` hides the segment;
+`STATUSLINE_GPU=pdh` (Windows) uses the counters only and never touches the
+driver, which keeps a laptop's sleeping NVIDIA GPU asleep.
 
 The context count comes from the payload Claude Code sends: `total_input_tokens`,
 then `current_usage`, then `used_percentage`, each accepted only if it fits the
@@ -253,14 +273,14 @@ order until it fits. Line 1: the pace time in parentheses, cost, elapsed,
 `think`, the pace words, effort, the 5h countdown, the gauge, the 7d countdown,
 then the token count (its percentage stays). Line 2: the unlit lamps (together),
 the title down to 30 columns, the goal's condition, version, the title down to
-18, VM, the loop detail, the title, RAM, dir, host, CPU, and only then a lit
+18, VM, the loop detail, the title, RAM, GPU, dir, host, CPU, and only then a lit
 lamp. Nothing wraps, and the budget numbers and lit lamps are the last to go. `--width N` (or
 `STATUSLINE_WIDTH`) overrides the detected width; `--width 0` never shortens.
 In a 120-column window the lines above become:
 
 ```
 Fable 5.1 · ⚡max | 🟢 █░░░░░░░░░ 136.8K/1M ( 13.7%) | 5h  11% ⏳0h 41m | 7d  33% used · 16% under pace · ⏳3d 13h
-CPU  23% · RAM  78% · VM  77% · 🏠 my-mac | mydir | goal · loop · rc | 💬 fix the flaky parser test | v26.12.07
+CPU  23% · GPU  31% · RAM  78% · VM  77% · 🏠 my-mac | mydir | goal · loop · rc | 💬 fix the flaky parser test | v26.12.07
 ```
 
 ---
