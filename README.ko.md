@@ -94,12 +94,12 @@ CPU  10% · RAM  56% · VM   0% · 🌐 ip-10-0-1-23 | mydir | goal · loop · r
 | 환경 | 읽는 곳 |
 |---|---|
 | Windows, NVIDIA | `nvml.dll` (드라이버에 포함) |
-| Windows, AMD·Intel·그 외 | 작업 관리자 GPU 그래프가 쓰는 "GPU Engine" 성능 카운터(PDH) 중 가장 바쁜 엔진. 읽는 데 약 0.3초라서 5초마다 갱신 |
+| Windows, AMD·Intel·그 외 | 작업 관리자 GPU 그래프가 쓰는 "GPU Engine" 성능 카운터(PDH) 중, 하드웨어 어댑터(DXGI로 소프트웨어 렌더러와 구분)의 가장 바쁜 엔진. 읽는 데 약 0.3초라서 5초마다 갱신 |
 | Linux, AMD | `/sys/class/drm/card*/device/gpu_busy_percent` (amdgpu) |
 | Linux, NVIDIA | `libnvidia-ml.so.1` (드라이버에 포함)을 실행 중에 불러옴. WSL2의 사본도 찾음. 3초마다 갱신 |
 | macOS | `ioreg`의 `IOAccelerator` "Device Utilization %" — 유일한 서브프로세스이며 3초마다 갱신 |
 
-읽을 수 있는 게 없으면(GPU 없는 서버·EC2, 컨테이너, 드라이버 없음, Linux의 Intel 내장 그래픽) 그 칸은 그냥 그려지지 않습니다. Linux에서 절전 중인 NVIDIA GPU(노트북 dGPU)는 건드리지 않으므로 폴링이 GPU를 깨우지 않습니다. 이때 0%로 표시하며, 읽을 방법이 없는 Intel 내장 그래픽이 함께 있으면 그 칸을 아예 그리지 않습니다. `STATUSLINE_GPU=off`로 끄고, Windows에서 `STATUSLINE_GPU=pdh`는 성능 카운터만 써서 드라이버를 건드리지 않으므로 노트북의 절전 중인 NVIDIA GPU가 계속 잠들어 있습니다.
+읽을 수 있는 게 없으면(GPU 없는 서버·가상머신·EC2 — 소프트웨어 렌더러만 있는 Windows 포함 —, 컨테이너, 드라이버 없음, Linux의 Intel 내장 그래픽) 그 칸은 그냥 그려지지 않습니다. NVML을 읽는 데는 갱신마다 시간이 조금 듭니다(RTX 카드가 있는 Windows 데스크톱에서 약 30ms). Linux에서 절전 중인 NVIDIA GPU(노트북 dGPU)는 건드리지 않으므로 폴링이 GPU를 깨우지 않습니다. 이때 0%로 표시하며, 읽을 방법이 없는 Intel 내장 그래픽이 함께 있으면 그 칸을 아예 그리지 않습니다. `STATUSLINE_GPU=off`로 끄고, Windows에서 `STATUSLINE_GPU=pdh`는 성능 카운터만 써서 드라이버를 건드리지 않으므로 노트북의 절전 중인 NVIDIA GPU가 계속 잠들어 있습니다.
 
 컨텍스트 토큰 수는 Claude Code가 보내는 페이로드에서 가져옵니다: `total_input_tokens`, 그다음 `current_usage`, 그다음 `used_percentage` 순이며, 각 값은 창 크기 안에 들 때만 받아들이므로 한 필드가 엉뚱한 값이어도 게이지가 사라지는 대신 다음 후보로 넘어갑니다. transcript 파일은 셋 다 쓸 수 없을 때만 읽습니다.
 

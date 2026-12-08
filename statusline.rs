@@ -85,7 +85,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // each further same-day revision (so a newer same-day build sorts after an
 // older one). Date-based means a glance tells you how old a build is without
 // looking anything up.
-const VERSION: &str = "26.12.09";
+const VERSION: &str = "26.12.09.2";
 
 // ---------------- ANSI palette ----------------
 const RESET: &str = "\x1b[0m";
@@ -1488,8 +1488,10 @@ mod gpu {
             } else {
                 Some(0.0)
             }
-        } else {
+        } else if pci.nvidia || linux::nvidia_driver_loaded() {
             cached(sid, 3.0, 30.0, nvml::max_util)
+        } else {
+            None // no NVIDIA driver: nothing for NVML to find, and no state file written
         };
         max_of(linux::amd_busy(), nvidia)
     }
@@ -1542,8 +1544,12 @@ mod gpu {
     /// (process, engine). The processes sharing an engine are summed, then the busiest
     /// engine (3D, Compute, Copy, VideoDecode …) of any adapter wins — the figure Task
     /// Manager shows as the GPU's headline percentage.
+    ///
+    /// `adapters`, when known, lists the LUIDs (`luid_0x…_0x…`) of the real GPUs: the
+    /// engines of anything else — the software renderer every Windows box has, which
+    /// is all a GPU-less VM or EC2 instance has — are left out.
     #[allow(dead_code)]
-    pub fn busiest_engine(items: &[(String, f64)]) -> Option<f64> {
+    pub fn busiest_engine(items: &[(String, f64)], adapters: Option<&[String]>) -> Option<f64> {
         let mut sums: Vec<(String, f64)> = Vec::new();
         for (name, v) in items {
             if !v.is_finite() {
@@ -1554,6 +1560,11 @@ mod gpu {
                 Some(i) => n[i..].to_string(),
                 None => continue,
             };
+            if let Some(list) = adapters {
+                if !list.iter().any(|l| key.starts_with(l.as_str())) {
+                    continue;
+                }
+            }
             match sums.iter_mut().find(|(k, _)| *k == key) {
                 Some(e) => e.1 += *v,
                 None => sums.push((key, *v)),
@@ -1738,20 +1749,26 @@ mod gpu {
             fn PdhCloseQuery(query: isize) -> i32;
         }
 
-        /// A rate counter needs two samples, so this waits 100 ms between them.
+        /// A rate counter needs two samples, so this waits 100 ms between them. Only the
+        /// hardware adapters DXGI reports count; with none (a GPU-less VM / EC2 box) the
+        /// counters are not read at all.
         pub fn busiest() -> Option<f64> {
+            let hw = super::dxgi::hardware_luids();
+            if hw.as_ref().map_or(false, |h| h.is_empty()) {
+                return None;
+            }
             unsafe {
                 let mut q: isize = 0;
                 if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 {
                     return None;
                 }
-                let r = sample(q);
+                let r = sample(q, hw.as_deref());
                 PdhCloseQuery(q);
                 r
             }
         }
 
-        unsafe fn sample(q: isize) -> Option<f64> {
+        unsafe fn sample(q: isize, adapters: Option<&[String]>) -> Option<f64> {
             let path: Vec<u16> = "\\GPU Engine(*)\\Utilization Percentage\0"
                 .encode_utf16()
                 .collect();
@@ -1808,7 +1825,117 @@ mod gpu {
                 let name = String::from_utf16_lossy(std::slice::from_raw_parts(it.name, len));
                 v.push((name, it.fmt.value));
             }
-            super::busiest_engine(&v)
+            super::busiest_engine(&v, adapters)
+        }
+    }
+
+    // ---- Windows: which adapters are real GPUs (DXGI) ----
+    #[cfg(target_os = "windows")]
+    pub mod dxgi {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        }
+
+        #[repr(C)]
+        struct Guid {
+            d1: u32,
+            d2: u16,
+            d3: u16,
+            d4: [u8; 8],
+        }
+        // IID_IDXGIFactory1 {770aae78-f26f-4dba-a829-253c83d1b387}
+        const IID_IDXGI_FACTORY1: Guid = Guid {
+            d1: 0x770a_ae78,
+            d2: 0xf26f,
+            d3: 0x4dba,
+            d4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+        };
+
+        /// DXGI_ADAPTER_DESC1
+        #[repr(C)]
+        struct Desc1 {
+            description: [u16; 128],
+            vendor_id: u32,
+            device_id: u32,
+            sub_sys_id: u32,
+            revision: u32,
+            dedicated_video_memory: usize,
+            dedicated_system_memory: usize,
+            shared_system_memory: usize,
+            luid_low: u32,
+            luid_high: i32,
+            flags: u32,
+        }
+        const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+        const VENDOR_MICROSOFT: u32 = 0x1414; // Basic Render Driver, remote-display adapters
+
+        type Create = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+        type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+        type EnumAdapters1 = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        type GetDesc1 = unsafe extern "system" fn(*mut c_void, *mut Desc1) -> i32;
+
+        /// Slot `i` of a COM object's vtable.
+        unsafe fn slot(obj: *mut c_void, i: usize) -> *const c_void {
+            let vtbl = *(obj as *const *const *const c_void);
+            *vtbl.add(i)
+        }
+
+        unsafe fn release(obj: *mut c_void) {
+            let f: Release = std::mem::transmute(slot(obj, 2)); // IUnknown::Release
+            f(obj);
+        }
+
+        /// The LUIDs of the hardware adapters, spelled as in the PDH instance names
+        /// ("luid_0x00000000_0x00013dcd"); None when DXGI cannot be asked. Loaded only
+        /// here (System32 only) so the usual refresh never pays for dxgi.dll.
+        pub fn hardware_luids() -> Option<Vec<String>> {
+            unsafe {
+                let name: Vec<u16> = "dxgi.dll\0".encode_utf16().collect();
+                let lib = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), 0x800);
+                if lib.is_null() {
+                    return None;
+                }
+                // dxgi.dll stays loaded: it may keep threads of its own, and the
+                // process is about to exit anyway
+                let create = GetProcAddress(lib, b"CreateDXGIFactory1\0".as_ptr());
+                if create.is_null() {
+                    return None;
+                }
+                let create: Create = std::mem::transmute(create);
+                let mut factory: *mut c_void = std::ptr::null_mut();
+                if create(&IID_IDXGI_FACTORY1, &mut factory) < 0 || factory.is_null() {
+                    return None;
+                }
+                // IDXGIFactory1::EnumAdapters1 = slot 12 (IUnknown 3 + IDXGIObject 4 +
+                // IDXGIFactory 5); IDXGIAdapter1::GetDesc1 = slot 10 (3 + 4 + IDXGIAdapter 3)
+                let enum_adapters: EnumAdapters1 = std::mem::transmute(slot(factory, 12));
+                let mut out = Vec::new();
+                for i in 0..16u32 {
+                    let mut a: *mut c_void = std::ptr::null_mut();
+                    // DXGI_ERROR_NOT_FOUND (negative) ends the list
+                    if enum_adapters(factory, i, &mut a) < 0 || a.is_null() {
+                        break;
+                    }
+                    let get_desc: GetDesc1 = std::mem::transmute(slot(a, 10));
+                    let mut d: Desc1 = std::mem::zeroed();
+                    if get_desc(a, &mut d) >= 0
+                        && d.flags & DXGI_ADAPTER_FLAG_SOFTWARE == 0
+                        && d.vendor_id != VENDOR_MICROSOFT
+                    {
+                        out.push(format!(
+                            "luid_0x{:08x}_0x{:08x}",
+                            d.luid_high as u32, d.luid_low
+                        ));
+                    }
+                    release(a);
+                }
+                release(factory);
+                Some(out)
+            }
         }
     }
 
@@ -1856,6 +1983,14 @@ mod gpu {
                 best = max_of(best, v);
             }
             best
+        }
+
+        /// The NVIDIA kernel driver is loaded (/proc/driver/nvidia, also mounted into GPU
+        /// containers) or this is WSL2, whose GPU (/dev/dxg) is not on a PCI bus.
+        pub fn nvidia_driver_loaded() -> bool {
+            ["/proc/driver/nvidia/version", "/dev/nvidiactl", "/dev/dxg"]
+                .iter()
+                .any(|p| Path::new(p).exists())
         }
 
         pub struct Pci {
@@ -2042,8 +2177,9 @@ fn cpu_percent(sid: &str) -> Option<f64> {
         ),
     )
     .is_ok()
+        && fs::rename(&tmp, &state_path).is_err()
     {
-        let _ = fs::rename(&tmp, &state_path);
+        let _ = fs::remove_file(&tmp); // never leave a stray .tmp behind
     }
 
     Some(pct)
@@ -2916,8 +3052,8 @@ fn save_scan(path: &Path, st: &Scan) {
     }
     // atomic replace, as for the CPU counters
     let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
-    if fs::write(&tmp, scan_to_json(st)).is_ok() {
-        let _ = fs::rename(&tmp, path);
+    if fs::write(&tmp, scan_to_json(st)).is_ok() && fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -3680,22 +3816,30 @@ mod tests {
             it("pid_26468_luid_0x00000000_0x00013dcd_phys_0_eng_1_engtype_VideoDecode", 40.0),
             it("pid_7_luid_0x00000000_0x0000aaaa_phys_0_eng_0_engtype_3D", 12.0), // other adapter
         ];
-        assert_eq!(gpu::busiest_engine(&v), Some(70.0));
+        assert_eq!(gpu::busiest_engine(&v, None), Some(70.0));
+        // only the listed (hardware) adapters count: the other one's 12% stands alone
+        let only = vec!["luid_0x00000000_0x0000aaaa".to_string()];
+        assert_eq!(gpu::busiest_engine(&v, Some(&only)), Some(12.0));
+        // a box whose only adapter is the software renderer: nothing to show
+        assert_eq!(gpu::busiest_engine(&v, Some(&[])), None);
         // more than 100 in one engine (rounding across processes) is clipped
         let v = vec![
             it("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 70.0),
             it("pid_2_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 45.0),
         ];
-        assert_eq!(gpu::busiest_engine(&v), Some(100.0));
+        assert_eq!(gpu::busiest_engine(&v, None), Some(100.0));
         // idle GPU: instances exist, all zero → 0%, not "unknown"
         assert_eq!(
-            gpu::busiest_engine(&[it("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 0.0)]),
+            gpu::busiest_engine(&[it("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 0.0)], None),
             Some(0.0)
         );
         // no instances / unparseable / NaN → unknown
-        assert_eq!(gpu::busiest_engine(&[]), None);
-        assert_eq!(gpu::busiest_engine(&[it("garbage", 50.0)]), None);
-        assert_eq!(gpu::busiest_engine(&[it("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", f64::NAN)]), None);
+        assert_eq!(gpu::busiest_engine(&[], None), None);
+        assert_eq!(gpu::busiest_engine(&[it("garbage", 50.0)], None), None);
+        assert_eq!(
+            gpu::busiest_engine(&[it("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", f64::NAN)], None),
+            None
+        );
     }
 
     #[test]
@@ -3728,6 +3872,21 @@ mod tests {
         fs::write(&file, r#"{"t": 99999999999.0, "v": 55.0}"#).unwrap();
         assert_eq!(run(100.0, 100.0, Some(1.0)), Some(1.0));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn gpu_dxgi_luids_are_spelled_like_pdh_instances() {
+        // every Windows has at least the software renderer, which must not be listed;
+        // whatever is listed must match the "luid_0x<high>_0x<low>" of a PDH instance
+        if let Some(list) = gpu::dxgi::hardware_luids() {
+            eprintln!("hardware adapters: {:?}", list);
+            for l in &list {
+                assert_eq!(l.len(), 26, "{}", l);
+                assert!(l.starts_with("luid_0x") && &l[15..18] == "_0x", "{}", l);
+                assert!(l[7..].chars().all(|c| c == '_' || c == 'x' || c.is_ascii_hexdigit()), "{}", l);
+            }
+        }
     }
 
     #[test]

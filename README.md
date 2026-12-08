@@ -154,13 +154,15 @@ exposes it, with nothing to install:
 | Where | Source |
 |---|---|
 | Windows, NVIDIA | `nvml.dll` (ships with the driver) |
-| Windows, AMD / Intel / any | the "GPU Engine" performance counters behind Task Manager's GPU graph (PDH) — the busiest engine; ~0.3 s to read, so it is refreshed every 5 s |
+| Windows, AMD / Intel / any | the "GPU Engine" performance counters behind Task Manager's GPU graph (PDH) — the busiest engine of a hardware adapter (DXGI tells them from the software renderer); ~0.3 s to read, so it is refreshed every 5 s |
 | Linux, AMD | `/sys/class/drm/card*/device/gpu_busy_percent` (amdgpu) |
 | Linux, NVIDIA | `libnvidia-ml.so.1` (ships with the driver), loaded at run time; also finds WSL2's copy; refreshed every 3 s |
 | macOS | `ioreg` `IOAccelerator` "Device Utilization %" — the one subprocess, refreshed every 3 s |
 
-Where nothing is readable (a server or EC2 box without a GPU, a container, no
-driver, Intel integrated graphics on Linux) the segment is simply not drawn.
+Where nothing is readable (a server, VM or EC2 box without a GPU — on Windows
+too, where only the software renderer is there — a container, no driver, Intel
+integrated graphics on Linux) the segment is simply not drawn. Reading NVML
+costs some time per refresh (about 30 ms on a Windows desktop with an RTX card).
 A runtime-suspended NVIDIA GPU on Linux (a laptop's dGPU) is not touched, so
 polling never wakes it: it reads 0%, or the segment is left out when an Intel
 iGPU — which has no counter to read — sits beside it. `STATUSLINE_GPU=off` hides the segment;

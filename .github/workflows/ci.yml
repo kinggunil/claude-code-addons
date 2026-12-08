@@ -19,7 +19,7 @@ jobs:
         os: [ubuntu-22.04, ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: toolchain
         run: rustc --version
@@ -76,6 +76,12 @@ jobs:
           # an out-of-range total_input_tokens falls through to current_usage instead of blanking the gauge
           out=$(printf '{"model":{"display_name":"Opus 4.8 (1M context)"},"context_window":{"context_window_size":1000000,"total_input_tokens":4457100,"current_usage":{"input_tokens":2,"cache_creation_input_tokens":8000,"cache_read_input_tokens":112000}}}' | ./statusline-rs --ascii --width 0 | strip)
           echo "$out" | grep -q '120.0K/1M' || { echo "context fallback failed: $out"; exit 1; }
+          # GPU: whatever this runner has (usually nothing: no segment), and
+          # STATUSLINE_GPU=off must drop the segment while the other meters stay
+          echo "GPU here: $(payload 11 136779 5.37 | ./statusline-rs --ascii --width 0 | strip | grep -o 'GPU *[0-9]*%' || echo 'none (segment hidden)')"
+          out=$(payload 11 136779 5.37 | STATUSLINE_GPU=off ./statusline-rs --ascii --width 0 | strip)
+          echo "$out" | grep -q 'CPU' || { echo "CPU meter missing: $out"; exit 1; }
+          if echo "$out" | grep -q 'GPU'; then echo "STATUSLINE_GPU=off still drew a GPU: $out"; exit 1; fi
 
   installer:
     strategy:
@@ -85,7 +91,7 @@ jobs:
         tool: [python3, node]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: install into a scratch HOME, twice (${{ matrix.tool }} patches settings.json)
         shell: bash
@@ -151,7 +157,7 @@ jobs:
   installer-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: install into a scratch profile, twice
         shell: pwsh
