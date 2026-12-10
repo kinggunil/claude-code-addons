@@ -15,10 +15,12 @@
 // Reads Claude Code's JSON on stdin and prints a two-line colored status bar,
 // split by domain:
 //   line 1 (Claude budget): model · effort · think | context gauge | 5h | 7d pace | elapsed · cost
-//   line 2 (where / which):  CPU · GPU · RAM · VM · host | dir | goal · loop · rc | session title | version [↑newer]
+//   line 2 (where / which):  CPU · GPU · RAM · VM · host | dir | goal · loop · rc | session name | version [↑newer]
 //
-// Session title: the name `claude --resume` lists for this session — what /rename
-//   (or `claude -n <name>`) set, bold; else the title Claude Code generated.
+// Session name: the name other Claude Code sessions on this machine address this
+//   one by (/list-agents, SendMessage) — `name` in its record in the session
+//   registry (~/.claude/sessions/<pid>.json), not in the status-line payload. Bold
+//   once /rename set it; plain while it is the one Claude Code derived.
 // Lamps: `goal`, `loop` and `rc` sit as dim lower-case words while off. On, each
 //   becomes a solid block of its color with dark bold capitals (" GOAL ",
 //   " LOOP ", " RC "; "[GOAL]" in ASCII) — a shape, not just a hue, so it
@@ -54,9 +56,9 @@
 //   Each line is fitted to it (minus a 2-column margin for Claude Code's framing)
 //   by shedding pieces in a fixed order — line 1: pace detail, cost, elapsed,
 //   think, pace words, effort, 5h countdown, gauge, 7d countdown, token count;
-//   line 2: unlit lamps, the long title, the goal text, version, more of the
-//   title, VM, loop detail, the title, RAM, dir, host, CPU, lit lamps — so a
-//   narrow window never wraps the line.
+//   line 2: unlit lamps, the goal text, version, VM, loop detail, the update
+//   marker, RAM, GPU, the session name, dir, host, CPU, lit lamps — so a narrow
+//   window never wraps the line.
 //   `--width N` (or STATUSLINE_WIDTH) overrides; 0 disables fitting.
 //
 // CPU% is the average load since the previous refresh: cumulative kernel counters
@@ -85,7 +87,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // each further same-day revision (so a newer same-day build sorts after an
 // older one). Date-based means a glance tells you how old a build is without
 // looking anything up.
-const VERSION: &str = "26.12.09.3";
+const VERSION: &str = "26.12.10";
 
 // ---------------- ANSI palette ----------------
 const RESET: &str = "\x1b[0m";
@@ -99,7 +101,7 @@ const C_DIR: &str = "\x1b[38;5;75m"; // blue
 const C_SEP: &str = "\x1b[38;5;238m"; // faint separator
 const C_HOST: &str = "\x1b[38;5;44m"; // cyan — local host (cool complement to SSH orange)
 const C_ERR: &str = "\x1b[38;5;196m"; // red
-const C_TITLE: &str = "\x1b[38;5;223m"; // cream  (session title)
+const C_NAME: &str = "\x1b[38;5;223m"; // cream  (session name)
 const C_LOOP: &str = "\x1b[38;5;30m"; // dark teal (loop lamp's detail: countdown, interval)
 const C_NOTE: &str = "\x1b[38;5;250m"; // light gray (goal condition text)
 // A lit lamp is a block: one of these backgrounds under dark text. Index 16, not
@@ -241,8 +243,8 @@ impl Glyphs {
         }
     }
 
-    /// Session title: "💬 name" / the bare name.
-    fn title(&self, name: &str) -> String {
+    /// Session name: "💬 name" / the bare name.
+    fn name(&self, name: &str) -> String {
         if self.ascii {
             name.to_string()
         } else {
@@ -506,12 +508,10 @@ fn libc_widths_ok() -> Option<bool> {
 // competes with the others on its line. The live budget numbers survive longest
 // on line 1; on line 2 the lit lamps do (they are short, and rarely on).
 const R_LAMP_OFF: u8 = 2; // unlit goal / loop / rc lamps
-const R_TITLE_LONG: u8 = 5; // session title: 48 → 30 columns
 const R_GOAL_TEXT: u8 = 8; // the goal's condition (the lamp stays)
 const R_PACE_TIME: u8 = 10;
 const R_COST: u8 = 15;
 const R_VERSION: u8 = 20;
-const R_TITLE_MID: u8 = 22; // session title: 30 → 18 columns
 const R_ELAPSED: u8 = 25;
 const R_THINK: u8 = 30;
 const R_PACE_WORDS: u8 = 35;
@@ -521,9 +521,9 @@ const R_EFFORT: u8 = 40;
 const R_RESET_5H: u8 = 45;
 const R_GAUGE: u8 = 50;
 const R_RESET_7D: u8 = 55;
-const R_TITLE: u8 = 58; // session title goes
 const R_RAM: u8 = 60;
 const R_GPU: u8 = 62; // sheds just after RAM; the CPU number outlasts both
+const R_NAME: u8 = 63; // session name: what other sessions call this one
 const R_UPDATE: u8 = 52; // "↑<newer version>" (the version tag itself goes at R_VERSION)
 const R_DIR: u8 = 65;
 const R_TOKENS: u8 = 70;
@@ -2751,12 +2751,16 @@ fn transcript_context_tokens(path: &str) -> u64 {
     0
 }
 
-// ---------------- session: title, goal, loop, remote control ----------------
+// ---------------- session: name, goal, loop, remote control ----------------
 //
-// The payload carries the session title (`session_name`). Goal, loop and Remote
-// Control are not in it, so they come from what Claude Code itself keeps on disk:
-//   rc   — ~/.claude/sessions/<pid>.json of the process running this session:
-//          `bridgeSessionId` is a string while Remote Control is linked, null after
+// None of the four is in the payload (its `session_name` is the session's title,
+// not the name other sessions use), so they come from what Claude Code itself
+// keeps on disk:
+//   name — ~/.claude/sessions/<pid>.json of the process running this session:
+//          `name`, the address /list-agents shows and SendMessage takes;
+//          `nameSource` is "derived" until /rename sets one
+//   rc   — the same record: `bridgeSessionId` is a string while Remote Control
+//          is linked, null after
 //   goal — the transcript: /goal and every verdict of its evaluator append a
 //          `goal_status` attachment; the last one says whether a goal is active
 //   loop — the transcript: the result of each ScheduleWakeup call (`scheduledFor`,
@@ -2870,7 +2874,7 @@ fn json_str(s: &str) -> String {
     o
 }
 
-// -- the session registry: is Remote Control linked, is the session working --
+// -- the session registry: its name, is Remote Control linked, is it working --
 
 /// What Claude Code publishes about a live session in ~/.claude/sessions/<pid>.json.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -2881,9 +2885,14 @@ struct Registry {
     status: String,
     /// when the process started, unix ms (0 = unknown)
     started_ms: f64,
+    /// what other sessions call this one; empty when this Claude Code has no name
+    name: String,
+    /// the name was set (/rename), not derived by Claude Code
+    named: bool,
 }
 
 fn registry_from(o: &Json) -> Registry {
+    let source = o.get("nameSource").and_then(Json::as_str).unwrap_or("");
     Registry {
         rc: o
             .get("bridgeSessionId")
@@ -2895,6 +2904,8 @@ fn registry_from(o: &Json) -> Registry {
             .unwrap_or("")
             .to_string(),
         started_ms: o.get("startedAt").and_then(Json::as_f64).unwrap_or(0.0),
+        name: o.get("name").and_then(Json::as_str).map(clean_text).unwrap_or_default(),
+        named: !source.is_empty() && source != "derived",
     }
 }
 
@@ -2938,7 +2949,7 @@ fn read_registry(dir: &Path, sid: &str) -> Option<Registry> {
     best
 }
 
-// -- the transcript: titles, the goal, the loops --
+// -- the transcript: the goal, the loops --
 
 /// A fixed-interval /loop: a recurring CronCreate job.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -2960,10 +2971,6 @@ struct Scan {
     off: u64,
     /// `off` is inside a line longer than a whole read: drop bytes up to its newline
     skip: bool,
-    /// the name /rename (or `claude -n`) gave the session
-    custom_title: String,
-    /// the title Claude Code generated
-    ai_title: String,
     /// the active goal's condition; empty = no goal
     goal: String,
     /// when the self-paced loop wakes next, unix ms; 0 = none scheduled
@@ -2978,15 +2985,13 @@ struct Scan {
 /// Lines worth parsing all carry one of these. Claude Code writes compact JSON
 /// and a quote inside a string value is always escaped, so text that merely
 /// mentions a key (this file open in a session, say) cannot match.
-const SCAN_NEEDLES: [&str; 8] = [
+const SCAN_NEEDLES: [&str; 6] = [
     "\"goal_status\"",
     "\"scheduledFor\"",
     "\"humanSchedule\"",
     "\"name\":\"CronCreate\"",
     "\"name\":\"CronDelete\"",
     "\"session_cron_carry\"",
-    "\"type\":\"custom-title\"",
-    "\"type\":\"ai-title\"",
 ];
 
 /// The longest transcript line worth a look: the records read here run to a few
@@ -3025,16 +3030,6 @@ fn scan_line(st: &mut Scan, line: &str) {
     let is = |j: &Json, k: &str| j.get(k).and_then(Json::as_bool) == Some(true);
 
     match o.get("type").and_then(Json::as_str).unwrap_or("") {
-        "custom-title" => {
-            if let Some(t) = text(&o, "customTitle") {
-                st.custom_title = t;
-            }
-        }
-        "ai-title" => {
-            if let Some(t) = text(&o, "aiTitle") {
-                st.ai_title = t;
-            }
-        }
         "attachment" => {
             let a = match o.get("attachment") {
                 Some(a) => a,
@@ -3221,12 +3216,10 @@ fn scan_to_json(st: &Scan) -> String {
         .map(|(call, cron)| format!("[{}, {}]", json_str(call), json_str(cron)))
         .collect();
     format!(
-        "{{\"path\": {}, \"off\": {}, \"skip\": {}, \"custom\": {}, \"ai\": {}, \"goal\": {}, \"wake\": {}, \"wake_over\": {}, \"crons\": [{}], \"pend\": [{}]}}",
+        "{{\"path\": {}, \"off\": {}, \"skip\": {}, \"goal\": {}, \"wake\": {}, \"wake_over\": {}, \"crons\": [{}], \"pend\": [{}]}}",
         json_str(&st.path),
         st.off,
         st.skip,
-        json_str(&st.custom_title),
-        json_str(&st.ai_title),
         json_str(&st.goal),
         st.wake_ms,
         st.wake_over,
@@ -3243,8 +3236,6 @@ fn scan_from_json(o: &Json) -> Scan {
         path: text(o, "path"),
         off: num(o, "off").max(0.0) as u64,
         skip: flag(o, "skip"),
-        custom_title: text(o, "custom"),
-        ai_title: text(o, "ai"),
         goal: text(o, "goal"),
         wake_ms: num(o, "wake"),
         wake_over: flag(o, "wake_over"),
@@ -3395,32 +3386,25 @@ fn fmt_wake(secs: f64) -> String {
 
 // -- line-2 pieces --
 
-/// The session title, shortened in steps as the terminal narrows. A name the
-/// user gave is bold; a generated one is not.
-fn title_item(title: &str, named: bool, g: &Glyphs) -> Item {
-    let paint = |cols: usize| {
+/// The longest session name drawn whole; a longer one (a long /rename) is cut.
+const NAME_COLS: usize = 32;
+
+/// The session name — the address other sessions use for this one. Bold once
+/// /rename set it; plain while it is the one Claude Code derived. A narrow
+/// terminal drops it whole rather than shorten it, since a shortened address would
+/// not reach anyone; only a /rename longer than NAME_COLS is cut, to keep the line
+/// in bounds.
+fn name_item(name: &str, named: bool, g: &Glyphs) -> Item {
+    Item::optional(
         format!(
             "{}{}{}{}",
             if named { BOLD } else { "" },
-            C_TITLE,
-            g.title(&truncate_cols(title, cols, g.ellipsis())),
+            C_NAME,
+            g.name(&truncate_cols(name, NAME_COLS, g.ellipsis())),
             RESET
-        )
-    };
-    let sizes = [(48, R_TITLE_LONG), (30, R_TITLE_MID), (18, R_TITLE)];
-    let mut cands = Vec::new();
-    let mut ranks = Vec::new();
-    for (i, (cols, rank)) in sizes.iter().enumerate() {
-        let text = paint(*cols);
-        // a title that already fits the next size has no step to take here
-        if sizes.get(i + 1).map(|(c, _)| paint(*c)).as_deref() == Some(text.as_str()) {
-            continue;
-        }
-        cands.push(text);
-        ranks.push(*rank);
-    }
-    cands.push(String::new());
-    Item::steps(cands, ranks)
+        ),
+        R_NAME,
+    )
 }
 
 fn lamp_off(word: &str, g: &Glyphs) -> Item {
@@ -3488,15 +3472,14 @@ fn rc_item(linked: bool, g: &Glyphs) -> Item {
     }
 }
 
-/// Line 2's session part: the lamps, then the title. The lamps — goal, loop, rc;
-/// a dim word while off, a color block while a goal is pursued / a loop is armed /
-/// Remote Control is linked — come first so their place doesn't move with the
-/// title's length. The title, the longest and least-watched piece, goes last, so
-/// a narrow terminal cuts it from the end. `goal_loop` is None when
-/// there is no transcript to read those two from, `rc` when no registry record
-/// names the session: a lamp without a source is not drawn.
+/// Line 2's session part: the lamps, then the session name. The lamps — goal,
+/// loop, rc; a dim word while off, a color block while a goal is pursued / a loop
+/// is armed / Remote Control is linked — come first so their place doesn't move
+/// with the name's length. `goal_loop` is None when there is no transcript to read
+/// those two from, `rc` when no registry record names the session: a lamp without
+/// a source is not drawn, and neither is an empty name.
 fn session_sectors(
-    title: &str,
+    name: &str,
     named: bool,
     goal_loop: Option<(&str, &LoopView)>,
     rc: Option<bool>,
@@ -3511,8 +3494,8 @@ fn session_sectors(
         lamps.push(rc_item(linked, g));
     }
     let mut out = vec![lamps];
-    if !title.is_empty() {
-        out.push(Sector::one(title_item(title, named, g)));
+    if !name.is_empty() {
+        out.push(Sector::one(name_item(name, named, g)));
     }
     out
 }
@@ -3633,7 +3616,7 @@ fn main() {
         .ok()
         .map(|t| t.as_secs_f64());
 
-    // ---- session: title (payload), remote control (registry), goal + loop (transcript) ----
+    // ---- session: name + remote control (registry), goal + loop (transcript) ----
     let reg = read_registry(&claude_dir().join("sessions"), sid);
     // nothing to read from: the goal and loop lamps are not drawn at all
     let scanned = !sid.is_empty() && !transcript.is_empty();
@@ -3649,25 +3632,10 @@ fn main() {
             save_scan(&state, &scan);
         }
     }
-    // the name `claude --resume` lists: what /rename set, else the generated title.
-    // The payload has it; the transcript covers a Claude Code that doesn't send it.
-    let sent = d
-        .get("session_name")
-        .and_then(Json::as_str)
-        .map(clean_text)
-        .unwrap_or_default();
-    let (title, named) = if !sent.is_empty() {
-        let named = sent == scan.custom_title;
-        (sent, named)
-    } else if !scan.custom_title.is_empty() {
-        (scan.custom_title.clone(), true)
-    } else {
-        (scan.ai_title.clone(), false)
-    };
 
     // ---- Two lines, each fitted to the terminal width ----
     //   Claude budget:  mode · context | 5h | 7d | elapsed · cost
-    //   where / which:  CPU · GPU · RAM · VM · host | dir | goal · loop · rc | title | version
+    //   where / which:  CPU · GPU · RAM · VM · host | dir | goal · loop · rc | name | version
     // Every piece carries a drop rank (R_*): on a narrow terminal the lowest go first.
     let mut claude: Vec<Sector> = Vec::new();
 
@@ -3764,7 +3732,7 @@ fn main() {
     }
     claude.push(spend);
 
-    // ---- where / which line: CPU · GPU · RAM · VM · host | dir | goal · loop · rc | title | version ----
+    // ---- where / which line: CPU · GPU · RAM · VM · host | dir | goal · loop · rc | name | version ----
     let mut local: Vec<Sector> = Vec::new();
 
     // machine sector first, live meters leading: CPU · GPU · RAM · VM at the very left
@@ -3802,9 +3770,10 @@ fn main() {
         R_DIR,
     )));
 
-    // which session: the goal / loop / rc lamps, then its title
+    // which session: the goal / loop / rc lamps, then its name
+    let (name, named) = reg.as_ref().map_or(("", false), |r| (r.name.as_str(), r.named));
     local.extend(session_sectors(
-        &title,
+        name,
         named,
         if scanned { Some((scan.goal.as_str(), &loops)) } else { None },
         reg.as_ref().map(|r| r.rc),
@@ -4423,10 +4392,10 @@ mod tests {
         all.push_str(&g.host("mac", false));
         all.push_str(&g.dot());
         all.push_str(g.hourglass());
-        all.push_str(&g.title("fix the parser"));
+        all.push_str(&g.name("kinggunil-fc"));
         all.push_str(g.ellipsis());
         let waiting = LoopView { wake_in: Some(725.0), ..LoopView::default() };
-        for s in session_sectors("fix the parser", true, Some(("all tests pass", &waiting)), Some(true), &g)
+        for s in session_sectors("kinggunil-fc", true, Some(("all tests pass", &waiting)), Some(true), &g)
             .iter()
             .chain(session_sectors("", false, Some(("", &LoopView::default())), Some(false), &g).iter())
         {
@@ -4595,7 +4564,7 @@ mod tests {
         assert!(!at_118.contains("think on"), "{}", at_118);
     }
 
-    // ---- session: title, goal, loop, remote control ----
+    // ---- session: name, goal, loop, remote control ----
 
     #[test]
     fn iso_timestamps_become_unix_ms() {
@@ -4612,7 +4581,7 @@ mod tests {
     #[test]
     fn text_is_cleaned_and_cut_by_columns() {
         assert_eq!(clean_text("  fix\n\tthe   parser \r\n"), "fix the parser");
-        // an escape sequence in a title must not reach the terminal
+        // an escape sequence in a name or a goal must not reach the terminal
         assert_eq!(clean_text("a\x1b[31mb"), "a [31mb");
         assert_eq!(truncate_cols("short", 10, "…"), "short");
         assert_eq!(truncate_cols("abcdefghij", 6, "…"), "abcde…");
@@ -4635,7 +4604,6 @@ mod tests {
 
     // transcript lines in the exact shapes Claude Code 2.1.3xx writes
     const T_AI: &str = r#"{"type":"ai-title","aiTitle":"Status line session lamps","sessionId":"s1"}"#;
-    const T_CUSTOM: &str = r#"{"type":"custom-title","customTitle":"statusline v2","sessionId":"s1"}"#;
     const T_WAKE: &str = r#"{"parentUuid":"p","isSidechain":false,"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_w","type":"tool_result","content":"Next wakeup scheduled for 15:28:00 (in 3546s)."}]},"uuid":"u","timestamp":"2026-12-07T05:28:53.551Z","toolUseResult":{"scheduledFor":1796624880000,"clampedDelaySeconds":3600,"wasClamped":false},"sessionId":"s1"}"#;
     const T_WAKE_STOP: &str = r#"{"parentUuid":"p","isSidechain":false,"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_x","type":"tool_result","content":"Loop stopped"}]},"uuid":"u","timestamp":"2026-12-07T05:29:04.193Z","toolUseResult":{"scheduledFor":0,"clampedDelaySeconds":0,"wasClamped":false,"stopped":true,"cancelledWakeups":1},"sessionId":"s1"}"#;
     const T_CRON_CALL: &str = r#"{"parentUuid":"p","isSidechain":false,"message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_c","name":"CronCreate","input":{"cron":"*/5 * * * *","prompt":"/check-deploy","recurring":true},"caller":{"type":"direct"}}]},"type":"assistant","uuid":"u","timestamp":"2026-12-07T05:28:52.741Z","sessionId":"s1"}"#;
@@ -4651,16 +4619,13 @@ mod tests {
     }
 
     #[test]
-    fn transcript_records_set_titles() {
+    fn transcript_titles_are_passed_over() {
+        // the status line shows the session's name, not its title: a title record
+        // changes nothing
         let mut st = Scan::default();
         scan_line(&mut st, T_AI);
-        assert_eq!(st.ai_title, "Status line session lamps");
-        assert_eq!(st.custom_title, "");
-        scan_line(&mut st, T_CUSTOM);
-        assert_eq!(st.custom_title, "statusline v2");
-        // the generated title keeps being rewritten; it never touches the given name
-        scan_line(&mut st, T_AI);
-        assert_eq!(st.custom_title, "statusline v2");
+        scan_line(&mut st, r#"{"type":"custom-title","customTitle":"statusline v2","sessionId":"s1"}"#);
+        assert_eq!(st, Scan::default());
     }
 
     #[test]
@@ -4761,7 +4726,7 @@ mod tests {
         let mut st = Scan::default();
         scan_transcript(&mut st, path, SCAN_SLICE);
         assert_eq!(st.off as usize, T_AI.len() + goal.len() + 2);
-        assert_eq!((st.ai_title.as_str(), st.goal.as_str()), ("Status line session lamps", "all tests pass"));
+        assert_eq!(st.goal, "all tests pass");
         assert_eq!(st.wake_ms, 0.0);
         // nothing new: nothing changes
         let same = st.clone();
@@ -4776,9 +4741,9 @@ mod tests {
         assert_eq!(st.off, fs::metadata(&p).unwrap().len());
 
         // a shorter file under the same name is a different transcript: start over
-        fs::write(&p, format!("{}\n", T_CUSTOM)).unwrap();
+        fs::write(&p, format!("{}\n", T_AI)).unwrap();
         scan_transcript(&mut st, path, SCAN_SLICE);
-        assert_eq!(st.custom_title, "statusline v2");
+        assert_eq!(st.off as usize, T_AI.len() + 1);
         assert_eq!((st.goal.as_str(), st.wake_ms), ("", 0.0));
 
         // a line longer than a whole read is stepped over, in as many reads as it
@@ -4795,7 +4760,7 @@ mod tests {
         }
         assert_eq!(st.off, len);
         assert!(!st.skip);
-        assert_eq!((st.ai_title.as_str(), st.goal.as_str()), ("Status line session lamps", "all tests pass"));
+        assert_eq!(st.goal, "all tests pass");
 
         // a missing file leaves the state alone
         let _ = fs::remove_file(&p);
@@ -4810,9 +4775,7 @@ mod tests {
             path: "C:\\Users\\me\\.claude\\projects\\p\\s.jsonl".to_string(),
             off: 123_456_789_012,
             skip: true,
-            custom_title: "say \"hi\"".to_string(),
-            ai_title: "상태창 설정".to_string(),
-            goal: "all tests pass".to_string(),
+            goal: "say \"all\" 테스트 pass".to_string(),
             wake_ms: 1_796_624_880_000.0,
             wake_over: true,
             crons: vec![CronJob {
@@ -4836,18 +4799,29 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         // a crashed process of session X left its record; the live one started later
         fs::write(dir.join("100.json"), r#"{"pid":100,"sessionId":"X","startedAt":1000,"status":"idle","bridgeSessionId":"cse_old"}"#).unwrap();
-        fs::write(dir.join("200.json"), r#"{"pid":200,"sessionId":"X","startedAt":2000,"status":"busy","bridgeSessionId":null}"#).unwrap();
-        fs::write(dir.join("300.json"), r#"{"pid":300,"sessionId":"Y","startedAt":3000,"bridgeSessionId":"cse_01ABC"}"#).unwrap();
+        fs::write(dir.join("200.json"), r#"{"pid":200,"sessionId":"X","startedAt":2000,"status":"busy","bridgeSessionId":null,"name":"kinggunil-fc","nameSource":"derived"}"#).unwrap();
+        fs::write(dir.join("300.json"), r#"{"pid":300,"sessionId":"Y","startedAt":3000,"bridgeSessionId":"cse_01ABC","name":"deploy\u001b[31m watcher","nameSource":"rename"}"#).unwrap();
         // mentions X without being its record
         fs::write(dir.join("400.json"), r#"{"pid":400,"sessionId":"Z","startedAt":9000,"hostSessionId":"X"}"#).unwrap();
         fs::write(dir.join("200.abc.key"), "X").unwrap();
         fs::write(dir.join("500.json"), "{ torn").unwrap();
 
         let x = read_registry(&dir, "X").unwrap();
-        assert_eq!(x, Registry { rc: false, status: "busy".to_string(), started_ms: 2000.0 });
+        assert_eq!(
+            x,
+            Registry {
+                rc: false,
+                status: "busy".to_string(),
+                started_ms: 2000.0,
+                name: "kinggunil-fc".to_string(),
+                named: false,
+            }
+        );
         let y = read_registry(&dir, "Y").unwrap();
         assert!(y.rc);
         assert_eq!(y.status, "");
+        // a name that was set is marked so; an escape in it never reaches the terminal
+        assert_eq!((y.name.as_str(), y.named), ("deploy [31m watcher", true));
         assert_eq!(read_registry(&dir, "nobody"), None);
         assert_eq!(read_registry(&dir, ""), None);
         assert_eq!(read_registry(&dir.join("missing"), "X"), None);
@@ -4870,9 +4844,9 @@ mod tests {
     fn loop_view_follows_the_wakeup() {
         let now = 1_000_000_000.0;
         let reg = |status: &str, started: f64| Registry {
-            rc: false,
             status: status.to_string(),
             started_ms: started,
+            ..Registry::default()
         };
         let armed = |at: f64| Scan { wake_ms: at, ..Scan::default() };
 
@@ -4920,7 +4894,7 @@ mod tests {
             ..Scan::default()
         };
         let started = now - 3_600_000.0;
-        let reg = Registry { rc: false, status: "idle".to_string(), started_ms: started };
+        let reg = Registry { status: "idle".to_string(), started_ms: started, ..Registry::default() };
         // jobs die with the process that made them, and after 30 days
         let v = loop_view(&mut st, Some(&reg), now);
         assert_eq!(v.every, vec!["10m".to_string(), String::new()]);
@@ -4970,8 +4944,8 @@ mod tests {
         assert_eq!(show(rc_item(false, &a)), "rc");
 
         // a lamp with no source to read is not drawn
-        let s = session_sectors("t", false, None, None, &u);
-        assert_eq!(visible(&render_line(&s, " | ")), "💬 t");
+        let s = session_sectors("kinggunil-fc", false, None, None, &u);
+        assert_eq!(visible(&render_line(&s, " | ")), "💬 kinggunil-fc");
         let s = session_sectors("", false, None, Some(false), &u);
         assert_eq!(visible(&render_line(&s, " | ")), "rc");
     }
@@ -5042,7 +5016,7 @@ mod tests {
             let need = labels.iter().map(|l| display_width(l)).sum::<usize>() + 2 * display_width(&g.dot());
             assert_eq!(need, if g.ascii { 20 } else { 22 });
             for width in [None, Some(100), Some(60), Some(need), Some(need - 1), Some(5)] {
-                let mut v = session_sectors("fix the parser", true, Some(("all tests pass", &waiting)), Some(true), &g);
+                let mut v = session_sectors("kinggunil-fc", true, Some(("all tests pass", &waiting)), Some(true), &g);
                 v.push(Sector::one(Item::optional(format!("{}v26.12.07{}", C_DIM, RESET), R_VERSION)));
                 let line = fit_line(v, width, &sep);
                 let want: Vec<String> = match width {
@@ -5059,32 +5033,18 @@ mod tests {
     }
 
     #[test]
-    fn title_shrinks_in_steps() {
+    fn name_is_shown_whole_or_not_at_all() {
         let u = Glyphs::UNICODE;
-        let long = "kinggunil/claude-code-addons 상태창 설정 그리고 아주 긴 제목의 나머지 부분";
-        let it = title_item(long, false, &u);
-        // "💬 " + the title cut to 48 / 30 / 18 columns (a two-column syllable that
-        // would straddle the limit leaves one column unused), then nothing
-        let shown: Vec<String> = it.cands.iter().map(|c| visible(c)).collect();
-        assert_eq!(
-            shown,
-            vec![
-                "💬 kinggunil/claude-code-addons 상태창 설정 그리고…",
-                "💬 kinggunil/claude-code-addons…",
-                "💬 kinggunil/claude-…",
-                "",
-            ]
-        );
-        assert!(it.cands.iter().zip([51usize, 33, 21, 0]).all(|(c, max)| display_width(c) <= max));
-        assert_eq!(it.ranks, vec![R_TITLE_LONG, R_TITLE_MID, R_TITLE]);
-        // a title that already fits has no shorter forms to step through
-        let it = title_item("fix parser", true, &u);
-        assert_eq!(it.cands.len(), 2);
-        assert_eq!(visible(&it.cands[0]), "💬 fix parser");
-        assert!(it.cands[0].starts_with(BOLD), "a given name is bold");
-        assert!(!title_item("fix parser", false, &u).cands[0].contains(BOLD));
-        let it = title_item("a title of twenty-five col", false, &u);
-        assert_eq!(it.ranks, vec![R_TITLE_MID, R_TITLE]);
+        let it = name_item("kinggunil-fc", false, &u);
+        assert_eq!(it.cands.iter().map(|c| visible(c)).collect::<Vec<_>>(), vec!["💬 kinggunil-fc", ""]);
+        assert_eq!(it.ranks, vec![R_NAME]);
+        assert!(!it.cands[0].contains(BOLD), "a derived name is plain");
+        assert!(name_item("deploy-watcher", true, &u).cands[0].starts_with(BOLD), "a set name is bold");
+        assert_eq!(visible(name_item("kinggunil-fc", false, &Glyphs::ASCII).text()), "kinggunil-fc");
+        // a long /rename is cut to NAME_COLS, the cut marked
+        let long = name_item("kinggunil/claude-code-addons 상태창 세션 이름", true, &u);
+        assert_eq!(visible(long.text()), "💬 kinggunil/claude-code-addons 상…");
+        assert!(display_width(long.text()) <= NAME_COLS + 3);
     }
 
     #[test]
@@ -5100,7 +5060,7 @@ mod tests {
             machine.push(Item::optional(g.host("my-mac", false), R_HOST));
             let mut v = vec![machine, Sector::one(Item::optional("claude-code-addons".to_string(), R_DIR))];
             v.extend(session_sectors(
-                "kinggunil/claude-code-addons 상태창 설정",
+                "claude-code-addons-fc",
                 false,
                 Some((goal, loops)),
                 Some(rc),
@@ -5111,23 +5071,26 @@ mod tests {
         };
         let off = LoopView::default();
         let full = line("", &off, false, None);
-        assert!(full.ends_with("| claude-code-addons | goal · loop · rc | 💬 kinggunil/claude-code-addons 상태창 설정 | v26.12.07"), "{}", full);
+        assert!(full.ends_with("| claude-code-addons | goal · loop · rc | 💬 claude-code-addons-fc | v26.12.07"), "{}", full);
         // one column short: the three unlit lamps leave together, nothing else moves
         let w = display_width(&full);
         let tight = line("", &off, false, Some(w - 1));
-        assert!(tight.ends_with("| claude-code-addons | 💬 kinggunil/claude-code-addons 상태창 설정 | v26.12.07"), "{}", tight);
-        // lit lamps stay while the title shortens and the machine numbers go
+        assert!(tight.ends_with("| claude-code-addons | 💬 claude-code-addons-fc | v26.12.07"), "{}", tight);
+        // lit lamps stay while the machine numbers and the name go
         let waiting = LoopView { wake_in: Some(725.0), ..LoopView::default() };
         for width in [140usize, 120, 100, 80, 60, 40] {
             let l = line("all tests pass", &waiting, true, Some(width));
             assert!(display_width(&l) <= width, "width {}: {}", width, l);
             assert!(l.contains(" GOAL ") && l.contains(" LOOP ") && l.contains(" RC "), "width {}: {}", width, l);
         }
+        let l = line("all tests pass", &waiting, true, Some(140));
+        assert!(l.contains("💬 claude-code-addons-fc") && l.contains(" LOOP  ⏳12m"), "{}", l);
+        // narrower, the loop countdown goes before the name does
         let l = line("all tests pass", &waiting, true, Some(120));
-        assert!(l.contains("💬 kinggunil/") && l.contains(" LOOP  ⏳12m"), "{}", l);
+        assert!(l.contains("💬 claude-code-addons-fc") && !l.contains("⏳"), "{}", l);
         // unlit and lit side by side: only the lit one changes shape
         let l = line("", &waiting, false, None);
-        assert!(l.ends_with("| goal ·  LOOP  ⏳12m · rc | 💬 kinggunil/claude-code-addons 상태창 설정 | v26.12.07"), "{}", l);
+        assert!(l.ends_with("| goal ·  LOOP  ⏳12m · rc | 💬 claude-code-addons-fc | v26.12.07"), "{}", l);
         // with one lamp lit, the unlit two still go as a pair
         let l = line("", &off, true, Some(w - 1));
         assert!(l.contains("|  RC  |") && !l.contains("goal") && !l.contains("loop"), "{}", l);
